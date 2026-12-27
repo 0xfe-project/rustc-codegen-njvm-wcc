@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use cg_common::{emit_mp_path, NjvmOptLevel};
+use cg_common::{emit_nir_path, NjvmOptLevel};
 use codegen_core::{SectionKind, StaticDataInput, TargetSpec};
 use njvm::OptimizationLevel;
 use njvm_ir::{ConstVal, Expr, ExternGlobal, Module, Type};
@@ -78,11 +78,11 @@ pub(crate) fn codegen(
     let mut njvm_mod = module.module_llvm;
     njvm_mod.finalize_image();
 
-    // 1. Optional portable .mp dump (executes directly on Linux and Windows njvm-jit)
-    if let Some(mp_path) = emit_mp_path() {
-        let mp_bytes = njvm_io::write_module(&njvm_mod.ir);
-        fs::write(&mp_path, &mp_bytes)
-            .unwrap_or_else(|e| panic!("cg_njvm: failed to write {}: {e}", mp_path.display()));
+    // 1. Optional portable .nir v1 dump (executes directly on Linux and Windows njvm-jit)
+    if let Some(nir_path) = emit_nir_path() {
+        let nir_bytes = njvm_io::write_module(&njvm_mod.ir);
+        fs::write(&nir_path, &nir_bytes)
+            .unwrap_or_else(|e| panic!("cg_njvm: failed to write {}: {e}", nir_path.display()));
     }
 
     // 2. In-process native .o compilation via njvm + aot_core (zero C compiler)

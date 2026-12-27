@@ -11,16 +11,10 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 [[package]]
 name = "aot-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=5b9c8c3#5b9c8c33c21d846db588f10dc59f86ae682a480f"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=2bdfee5#2bdfee5e6f39e7c7134ac347f3d7f290d9f9d881"
 dependencies = [
  "codegen-core",
 ]
-
-[[package]]
-name = "autocfg"
-version = "1.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bumpalo"
@@ -38,7 +32,7 @@ version = "0.1.0"
 [[package]]
 name = "codegen-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=5b9c8c3#5b9c8c33c21d846db588f10dc59f86ae682a480f"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=2bdfee5#2bdfee5e6f39e7c7134ac347f3d7f290d9f9d881"
 dependencies = [
  "njvm-ir",
  "njvm-tracked-alloc",
@@ -67,7 +61,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "njvm"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=5b9c8c3#5b9c8c33c21d846db588f10dc59f86ae682a480f"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=2bdfee5#2bdfee5e6f39e7c7134ac347f3d7f290d9f9d881"
 dependencies = [
  "codegen-core",
  "njvm-ir",
@@ -76,27 +70,24 @@ dependencies = [
 [[package]]
 name = "njvm-io"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=5b9c8c3#5b9c8c33c21d846db588f10dc59f86ae682a480f"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=2bdfee5#2bdfee5e6f39e7c7134ac347f3d7f290d9f9d881"
 dependencies = [
  "njvm-ir",
  "njvm-link",
- "rmp-serde",
- "serde",
 ]
 
 [[package]]
 name = "njvm-ir"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=5b9c8c3#5b9c8c33c21d846db588f10dc59f86ae682a480f"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=2bdfee5#2bdfee5e6f39e7c7134ac347f3d7f290d9f9d881"
 dependencies = [
  "njvm-tracked-alloc",
- "serde",
 ]
 
 [[package]]
 name = "njvm-link"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=5b9c8c3#5b9c8c33c21d846db588f10dc59f86ae682a480f"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=2bdfee5#2bdfee5e6f39e7c7134ac347f3d7f290d9f9d881"
 dependencies = [
  "njvm-ir",
  "njvm-tracked-alloc",
@@ -107,16 +98,7 @@ dependencies = [
 [[package]]
 name = "njvm-tracked-alloc"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=5b9c8c3#5b9c8c33c21d846db588f10dc59f86ae682a480f"
-
-[[package]]
-name = "num-traits"
-version = "0.2.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
-dependencies = [
- "autocfg",
-]
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=2bdfee5#2bdfee5e6f39e7c7134ac347f3d7f290d9f9d881"
 
 [[package]]
 name = "proc-macro2"
@@ -148,25 +130,6 @@ dependencies = [
  "log",
  "rustc-hash",
  "smallvec",
-]
-
-[[package]]
-name = "rmp"
-version = "0.8.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "rmp-serde"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
-dependencies = [
- "rmp",
- "serde",
 ]
 
 [[package]]

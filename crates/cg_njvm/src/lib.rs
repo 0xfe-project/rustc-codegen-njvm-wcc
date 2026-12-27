@@ -119,7 +119,7 @@ impl ExtraBackendMethods for NjvmCodegenBackend {
         module_name: &str,
         _methods: &[AllocatorMethod],
     ) -> NjvmModule {
-        NjvmModule::new(module_name.to_string(), cg_common::emit_portable_mp())
+        NjvmModule::new(module_name.to_string(), cg_common::emit_portable_nir())
     }
 
     fn compile_codegen_unit(
@@ -135,7 +135,7 @@ impl ExtraBackendMethods for NjvmCodegenBackend {
             tcx,
             || {
                 let cgu = tcx.codegen_unit(cgu_name);
-                let mut njvm_mod = NjvmModule::new(cgu_name.to_string(), cg_common::emit_portable_mp());
+                let mut njvm_mod = NjvmModule::new(cgu_name.to_string(), cg_common::emit_portable_nir());
                 let mono_items = cgu.items_in_deterministic_order(tcx);
                 for &(item, _) in &mono_items {
                     if let MonoItem::Fn(instance) = item {

@@ -30,16 +30,16 @@ impl NjvmOptLevel {
     }
 }
 
-/// Optional path to dump emitted NJVM `.mp` module (for cross-OS JIT execution).
-pub fn emit_mp_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("CG_NJVM_EMIT_MP")
+/// Optional path to dump emitted NJVM `.nir` v1 module (for cross-OS JIT execution).
+pub fn emit_nir_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("CG_NJVM_EMIT_NIR")
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
 }
 
-/// Whether to stamp emitted `.mp` with `TargetLayout::portable64()` so the same
-/// `.mp` runs unmodified on Linux, Windows, and macOS `njvm-jit`.
-pub fn emit_portable_mp() -> bool {
+/// Whether to stamp emitted `.nir` with `TargetLayout::portable64()` so the same
+/// `.nir` runs unmodified on Linux, Windows, and macOS `njvm-jit`.
+pub fn emit_portable_nir() -> bool {
     std::env::var("CG_NJVM_PORTABLE")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
         .unwrap_or(false)
