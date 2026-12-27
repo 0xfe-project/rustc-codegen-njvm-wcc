@@ -16,10 +16,3 @@ edition = "2024"
 [profile.release]
 opt-level = 3
 debug = false
-
-[patch."https://github.com/0xfe-project/NJVM.git"]
-njvm = { path = "../NJVM/njvm" }
-njvm-ir = { path = "../NJVM/njvm-ir" }
-njvm-io = { path = "../NJVM/njvm-io" }
-codegen-core = { path = "../NJVM/codegen-core" }
-aot-core = { path = "../NJVM/aot-core" }
