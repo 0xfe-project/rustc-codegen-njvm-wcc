@@ -1,0 +1,14 @@
+[package]
+name = "rustc_codegen_wcc"
+version.workspace = true
+edition.workspace = true
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[lib]
+crate-type = ["dylib"]
+test = false
+
+[dependencies]
+cg_common = { path = "../cg_common" }

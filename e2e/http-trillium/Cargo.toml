@@ -1,0 +1,11 @@
+[package]
+name = "e2e-http-trillium"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+smol = "2"
+trillium-smol = "0.7"
+trillium-http = "1"
+trillium = "1"
+trillium-client = "0.9"

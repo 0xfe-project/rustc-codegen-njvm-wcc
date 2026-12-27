@@ -1,0 +1,19 @@
+[package]
+name = "rustc_codegen_njvm"
+version.workspace = true
+edition.workspace = true
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[lib]
+crate-type = ["dylib"]
+test = false
+
+[dependencies]
+cg_common = { path = "../cg_common" }
+njvm = { path = "../../../NJVM/njvm" }
+njvm-ir = { path = "../../../NJVM/njvm-ir" }
+njvm-io = { path = "../../../NJVM/njvm-io" }
+codegen-core = { path = "../../../NJVM/codegen-core" }
+aot-core = { path = "../../../NJVM/aot-core" }

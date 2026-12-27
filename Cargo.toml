@@ -1,0 +1,18 @@
+[workspace]
+members = [
+    "crates/cg_common",
+    "crates/cg_wcc",
+    "crates/cg_njvm",
+]
+exclude = [
+    "e2e/http-trillium",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+opt-level = 3
+debug = false
