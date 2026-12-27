@@ -8,7 +8,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 CG_NJVM_PORTABLE=1 CG_NJVM_EMIT_NIR="$WORK/demo.nir" NJVM_OPT_LEVEL="${NJVM_OPT_LEVEL:-2}" \
-  rustc +nightly -Z codegen-backend="$CG_NJVM" --crate-type=bin -C panic=abort -C codegen-units=1 -C link-arg=-lc \
+  rustc +nightly -Z codegen-backend="$CG_NJVM" --crate-type=bin -C panic=abort -C debug-assertions=off -C codegen-units=1 -C link-arg=-lc \
   "$ROOT/e2e/portable-nir/demo.rs" -o "$WORK/demo"
 
 NIR_SIZE="$(wc -c < "$WORK/demo.nir")"

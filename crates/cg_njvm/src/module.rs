@@ -1,21 +1,56 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use njvm_ir::{
-    AbiType, CallCSig, ConstVal, DataSegment, Export, ExportKind, ExternFunc, Function, Global,
-    GlobalType, InitExpr, MemoryType, Module, SegmentMode, TargetLayout, Type,
+    AbiType, CallCSig, ConstVal, DataSegment, Export, ExportKind, Expr, ExternFunc, ExternGlobal,
+    Function, Global, GlobalType, InitExpr, MemoryType, Module, Op, SegmentMode, TargetLayout,
+    Type as NjTy,
 };
 
-/// In-memory NJVM module accumulated for one Rust codegen unit.
-pub struct NjvmModule {
+use crate::types::{NjTypeKind, TypeRef, TypeStore};
+use crate::values::OpenFunction;
+
+#[derive(Clone, Debug)]
+pub enum StaticRelocTarget {
+    Symbol(String),
+    LocalFunc(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct StaticReloc {
+    pub offset: u64,
+    pub target: StaticRelocTarget,
+    pub addend: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct StaticObject {
     pub name: String,
-    pub ir: Module,
-    pub func_map: HashMap<String, u32>,
-    pub extern_func_map: HashMap<String, u32>,
-    pub rodata_bytes: Vec<u8>,
-    pub has_image_memory: bool,
+    pub bind_name: String,
+    pub bytes: Vec<u8>,
+    pub align: u32,
+    pub is_readonly: bool,
+    pub is_bss: bool,
+    pub is_tls: bool,
+    pub is_local: bool,
+    pub is_weak: bool,
+    pub relocs: Vec<StaticReloc>,
 }
 
 pub const IMAGE_STACK_TOP: u32 = 65536;
 pub const IMAGE_DATA_BASE: u32 = 65536;
+
+pub struct NjvmModule {
+    pub name: String,
+    pub portable: bool,
+    pub ir: Module,
+    pub local_funcs: HashMap<String, u32>,
+    pub open_functions: BTreeMap<String, OpenFunction>,
+    pub extern_func_map: HashMap<String, u32>,
+    pub extern_global_map: HashMap<String, u32>,
+    pub static_objects: Vec<StaticObject>,
+    pub static_by_name: HashMap<String, usize>,
+    pub anon_counter: u32,
+    pub local_exports: BTreeSet<String>,
+}
 
 impl NjvmModule {
     pub fn new(name: String, portable: bool) -> Self {
@@ -27,101 +62,318 @@ impl NjvmModule {
         };
         Self {
             name,
+            portable,
             ir,
-            func_map: HashMap::new(),
+            local_funcs: HashMap::new(),
+            open_functions: BTreeMap::new(),
             extern_func_map: HashMap::new(),
-            rodata_bytes: Vec::new(),
-            has_image_memory: false,
+            extern_global_map: HashMap::new(),
+            static_objects: Vec::new(),
+            static_by_name: HashMap::new(),
+            anon_counter: 0,
+            local_exports: BTreeSet::new(),
         }
     }
 
-    pub fn ensure_image(&mut self) {
-        if self.has_image_memory {
-            return;
-        }
-        self.has_image_memory = true;
-        self.ir.globals.push(Global {
-            ty: GlobalType { ty: Type::Ptr, mutable: true },
-            init: InitExpr::Const(ConstVal::I64(IMAGE_STACK_TOP as i64)),
-        });
-        self.ir.globals.push(Global {
-            ty: GlobalType { ty: Type::Ptr, mutable: false },
-            init: InitExpr::Const(ConstVal::I64(0)),
-        });
-        self.ir.stack_pointer = Some(0);
+    pub fn next_anon_name(&mut self, prefix: &str) -> String {
+        let id = self.anon_counter;
+        self.anon_counter += 1;
+        format!("__cg_njvm_{prefix}_{id}")
     }
 
-    pub fn intern_data(&mut self, bytes: &[u8]) -> u32 {
-        self.ensure_image();
-        let align = 8usize;
-        let pad = (align - (self.rodata_bytes.len() % align)) % align;
-        self.rodata_bytes.resize(self.rodata_bytes.len() + pad, 0);
-        let off = IMAGE_DATA_BASE + self.rodata_bytes.len() as u32;
-        self.rodata_bytes.extend_from_slice(bytes);
-        off
-    }
-
-    pub fn intern_extern_func(
-        &mut self,
-        name: &str,
-        params: Vec<AbiType>,
-        ret: AbiType,
-        fixed_args: Option<u32>,
-    ) -> u32 {
-        if let Some(&idx) = self.extern_func_map.get(name) {
-            return idx;
+    pub fn intern_call_c_sig(&mut self, sig: CallCSig) -> u32 {
+        if let Some(pos) = self.ir.call_c_sigs.iter().position(|s| s == &sig) {
+            return pos as u32;
         }
-        let sig_idx = self.ir.call_c_sigs.len() as u32;
-        self.ir.call_c_sigs.push(CallCSig { params, ret, fixed_args });
-        let ext_idx = self.ir.extern_funcs.len() as u32;
-        self.ir.extern_funcs.push(ExternFunc { name: name.to_string(), sig: sig_idx });
-        self.extern_func_map.insert(name.to_string(), ext_idx);
-        ext_idx
-    }
-
-    pub fn declare_func(&mut self, name: &str, params: Vec<Type>, results: Vec<Type>, export: bool) -> u32 {
-        if let Some(&idx) = self.func_map.get(name) {
-            return idx;
-        }
-        let idx = self.ir.functions.len() as u32;
-        self.ir.functions.push(Function {
-            params,
-            results,
-            locals: Vec::new(),
-            body: Vec::new(),
-        });
-        self.func_map.insert(name.to_string(), idx);
-        if export {
-            self.ir.exports.push(Export {
-                name: name.to_string(),
-                kind: ExportKind::Function,
-                index: idx,
-            });
-        }
+        let idx = self.ir.call_c_sigs.len() as u32;
+        self.ir.call_c_sigs.push(sig);
         idx
     }
 
-    pub fn finalize_image(&mut self) {
-        if !self.has_image_memory {
-            return;
+    pub fn intern_extern_func(&mut self, name: &str, sig: CallCSig) -> u32 {
+        if let Some(&idx) = self.extern_func_map.get(name) {
+            return idx;
         }
-        let total = IMAGE_DATA_BASE as usize + self.rodata_bytes.len();
-        let pages = ((total + 65535) / 65536).max(2) as u32;
-        self.ir.memories.push(MemoryType { min: pages, max: Some(pages), shared: false });
-        if !self.rodata_bytes.is_empty() {
-            self.ir.data.push(DataSegment {
+        let sig_idx = self.intern_call_c_sig(sig);
+        let idx = self.ir.extern_funcs.len() as u32;
+        self.ir.extern_funcs.push(ExternFunc {
+            name: name.to_string(),
+            sig: sig_idx,
+        });
+        self.extern_func_map.insert(name.to_string(), idx);
+        idx
+    }
+
+    pub fn intern_extern_global(&mut self, name: &str, is_tls: bool, size: u32) -> u32 {
+        if let Some(&idx) = self.extern_global_map.get(name) {
+            if is_tls && !self.ir.extern_tls_globals.contains(&idx) {
+                self.ir.extern_tls_globals.push(idx);
+            }
+            return idx;
+        }
+        let idx = self.ir.extern_globals.len() as u32;
+        self.ir.extern_globals.push(ExternGlobal {
+            name: name.to_string(),
+            ty: NjTy::Ptr,
+            mutable: true,
+            size,
+            align: 8,
+        });
+        if is_tls {
+            self.ir.extern_tls_globals.push(idx);
+        }
+        self.extern_global_map.insert(name.to_string(), idx);
+        idx
+    }
+
+    pub fn intern_frame_global(&mut self, size: u32) -> u32 {
+        let aligned = ((size.max(16) + 15) & !15).min(1 << 20);
+        let name = format!("__wcc_frame_{aligned}");
+        if let Some(&idx) = self.extern_global_map.get(&name) {
+            return idx;
+        }
+        let idx = self.ir.extern_globals.len() as u32;
+        self.ir.extern_globals.push(ExternGlobal {
+            name: name.clone(),
+            ty: NjTy::Ptr,
+            mutable: true,
+            size: aligned,
+            align: 16,
+        });
+        self.extern_global_map.insert(name, idx);
+        idx
+    }
+
+    pub fn add_static_object(&mut self, obj: StaticObject) -> usize {
+        if let Some(&idx) = self.static_by_name.get(&obj.name) {
+            self.static_objects[idx] = obj;
+            return idx;
+        }
+        let idx = self.static_objects.len();
+        self.static_by_name.insert(obj.name.clone(), idx);
+        self.static_objects.push(obj);
+        idx
+    }
+
+    pub fn declare_local_fn(
+        &mut self,
+        name: &str,
+        sig: TypeRef,
+        types: &TypeStore,
+        is_local: bool,
+        is_weak: bool,
+    ) -> u32 {
+        if let Some(&idx) = self.local_funcs.get(name) {
+            return idx;
+        }
+        let (ret_ty, param_types, is_variadic) = match types.get(sig) {
+            NjTypeKind::Func { ret, args, variadic } => (*ret, args.clone(), *variadic),
+            _ => (TypeRef(0), Vec::new(), false),
+        };
+
+        let has_agg_ret = types.is_aggregate(ret_ty);
+        let mut agg_param_indices = BTreeSet::new();
+        let mut ir_params = Vec::new();
+        let mut abi_params = Vec::new();
+
+        let abi_ret = types.to_abi_type(ret_ty, &mut self.ir.abi_structs);
+        if has_agg_ret {
+            ir_params.push(NjTy::Ptr);
+        }
+        for (i, &pty) in param_types.iter().enumerate() {
+            let at = types.to_abi_type(pty, &mut self.ir.abi_structs);
+            if at == AbiType::Void {
+                continue;
+            }
+            abi_params.push(at);
+            if let Some(sc) = types.to_njvm_scalar(pty) {
+                ir_params.push(sc);
+            } else {
+                agg_param_indices.insert(i);
+                ir_params.push(NjTy::Ptr);
+            }
+        }
+        let ir_results = if has_agg_ret {
+            Vec::new()
+        } else {
+            types.to_njvm_scalar(ret_ty).into_iter().collect()
+        };
+
+        let func_idx = self.ir.functions.len() as u32;
+        self.ir.functions.push(Function {
+            params: ir_params.clone(),
+            results: ir_results.clone(),
+            locals: Vec::new(),
+            body: Vec::new(),
+        });
+        self.local_funcs.insert(name.to_string(), func_idx);
+
+        if has_agg_ret || !agg_param_indices.is_empty() {
+            let sig_idx = self.intern_call_c_sig(CallCSig {
+                params: abi_params,
+                ret: abi_ret,
+                fixed_args: None,
+            });
+            self.ir.func_c_abi_sigs.push((func_idx, sig_idx));
+        }
+
+        if !is_local {
+            self.ir.exports.push(Export {
+                name: name.to_string(),
+                kind: ExportKind::Function,
+                index: func_idx,
+            });
+            if is_weak {
+                self.ir.weak_exports.push(name.to_string());
+            }
+        } else {
+            self.local_exports.insert(name.to_string());
+        }
+
+        let open = OpenFunction {
+            name: name.to_string(),
+            func_idx,
+            sig,
+            ret_ty,
+            param_types,
+            has_agg_ret,
+            agg_param_indices,
+            ir_params,
+            ir_results,
+            ir_locals: Vec::new(),
+            frame_local: None,
+            frame_bytes: 0,
+            blocks: BTreeMap::new(),
+            next_bb: 0,
+            is_variadic,
+            is_weak,
+            is_local,
+        };
+        self.open_functions.insert(name.to_string(), open);
+        func_idx
+    }
+
+    pub fn finalize_all_functions(&mut self) {
+        let open_map = std::mem::take(&mut self.open_functions);
+        for (_name, open) in open_map {
+            let mut body = Vec::new();
+            if let Some(frame_loc) = open.frame_local {
+                let frame_gid = self.intern_frame_global(open.frame_bytes);
+                body.push(Op::LocalSet {
+                    idx: frame_loc,
+                    val: Expr::ExternGlobalAddr(frame_gid),
+                });
+            }
+            for (_bb_id, bb) in open.blocks {
+                body.push(Op::Label {
+                    id: bb.label_id,
+                    params: Vec::new(),
+                });
+                body.extend(bb.ops);
+                if !bb.terminated {
+                    body.push(Op::Unreachable);
+                }
+            }
+            if body.is_empty() {
+                if let Some(&rt) = open.ir_results.first() {
+                    let z = zero_const_expr(rt);
+                    body.push(Op::Return { vals: vec![z] });
+                } else {
+                    body.push(Op::Return { vals: Vec::new() });
+                }
+            }
+            let f = &mut self.ir.functions[open.func_idx as usize];
+            f.params = open.ir_params;
+            f.results = open.ir_results;
+            f.locals = open.ir_locals;
+            f.body = body;
+        }
+    }
+
+    pub fn build_portable_nir_module(&self) -> Module {
+        let mut m = self.ir.clone();
+        m.target_layout = TargetLayout::portable64();
+
+        let mut data_buf: Vec<u8> = Vec::new();
+        let mut sym_offset: HashMap<String, u32> = HashMap::new();
+        for obj in &self.static_objects {
+            if obj.is_tls {
+                continue;
+            }
+            let a = (obj.align as usize).max(8);
+            let pad = (a - (data_buf.len() % a)) % a;
+            data_buf.resize(data_buf.len() + pad, 0);
+            let off = IMAGE_DATA_BASE + data_buf.len() as u32;
+            sym_offset.insert(obj.bind_name.clone(), off);
+            sym_offset.insert(obj.name.clone(), off);
+            if obj.is_bss {
+                data_buf.resize(data_buf.len() + obj.bytes.len(), 0);
+            } else {
+                data_buf.extend_from_slice(&obj.bytes);
+            }
+        }
+
+        if !data_buf.is_empty() {
+            m.globals.push(Global {
+                ty: GlobalType { ty: NjTy::Ptr, mutable: true },
+                init: InitExpr::Const(ConstVal::I64(IMAGE_STACK_TOP as i64)),
+            });
+            m.globals.push(Global {
+                ty: GlobalType { ty: NjTy::Ptr, mutable: false },
+                init: InitExpr::Const(ConstVal::I64(0)),
+            });
+            m.stack_pointer = Some(0);
+            let total = IMAGE_DATA_BASE as usize + data_buf.len();
+            let pages = ((total + 65535) / 65536).max(2) as u32;
+            m.memories.push(MemoryType { min: pages, max: None, shared: false });
+            m.data.push(DataSegment {
                 mode: SegmentMode::Active {
                     index: 0,
                     offset: InitExpr::Const(ConstVal::I32(IMAGE_DATA_BASE as i32)),
                 },
-                bytes: std::mem::take(&mut self.rodata_bytes),
+                bytes: data_buf,
             });
+
+            let ext_offsets: Vec<Option<u32>> = m
+                .extern_globals
+                .iter()
+                .map(|g| sym_offset.get(&g.name).copied())
+                .collect();
+
+            fn rewrite_expr(e: &mut Expr, ext_offsets: &[Option<u32>]) {
+                if let Expr::ExternGlobalAddr(gid) = *e {
+                    if let Some(Some(off)) = ext_offsets.get(gid as usize) {
+                        *e = Expr::Binary {
+                            op: njvm_ir::BinaryOp::Add,
+                            lhs: Box::new(Expr::GlobalGet(1)),
+                            rhs: Box::new(Expr::Const {
+                                ty: NjTy::Ptr,
+                                val: ConstVal::I64(*off as i64),
+                            }),
+                            ty: NjTy::Ptr,
+                        };
+                        return;
+                    }
+                }
+                e.visit_operands_mut(&mut |child| rewrite_expr(child, ext_offsets));
+            }
+            for f in &mut m.functions {
+                for op in &mut f.body {
+                    njvm_ir::computed_goto::for_each_expr_mut(op, &mut |x| rewrite_expr(x, &ext_offsets));
+                }
+            }
         }
+        m
     }
 }
 
-pub struct NjvmModuleBuffer(pub Vec<u8>);
-
-impl rustc_codegen_ssa::traits::ModuleBufferMethods for NjvmModuleBuffer {
-    fn data(&self) -> &[u8] { &self.0 }
+pub fn zero_const_expr(ty: NjTy) -> Expr {
+    let val = match ty {
+        NjTy::I8 | NjTy::U8 | NjTy::I16 | NjTy::U16 | NjTy::I32 | NjTy::U32 => ConstVal::I32(0),
+        NjTy::I64 | NjTy::U64 | NjTy::Ptr => ConstVal::I64(0),
+        NjTy::F32 => ConstVal::F32(0),
+        NjTy::F64 => ConstVal::F64(0),
+        NjTy::V128 => ConstVal::V128([0; 16]),
+    };
+    Expr::Const { ty, val }
 }
