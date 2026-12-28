@@ -11,6 +11,7 @@ pub struct BasicBlockId(pub u32);
 #[derive(Clone, Debug)]
 pub enum ValKind {
     Local { local_idx: u32, nj_ty: NjTy },
+    FramePtr { frame_offset: u32 },
     FrameAgg { frame_offset: u32, size: u32 },
     IntConst(u128),
     FloatConst(f64),

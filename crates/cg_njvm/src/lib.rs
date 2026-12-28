@@ -24,6 +24,7 @@ mod emit;
 mod intrinsic;
 mod module;
 mod types;
+mod unwind;
 mod values;
 
 use std::any::Any;

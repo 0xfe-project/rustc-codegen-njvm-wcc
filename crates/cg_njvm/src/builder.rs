@@ -110,6 +110,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             .unwrap_or(NjTy::Ptr);
         match info.kind {
             ValKind::Local { local_idx, nj_ty } => (Expr::LocalGet(local_idx), nj_ty),
+            ValKind::FramePtr { frame_offset } => (self.frame_ptr_expr(frame_offset), NjTy::Ptr),
             ValKind::FrameAgg { frame_offset, .. } => {
                 if default_nj == NjTy::V128 {
                     (Expr::Load { ty: MemType::V128, ptr: Box::new(self.frame_ptr_expr(frame_offset)), offset: 0, align: 0 }, NjTy::V128)
@@ -747,11 +748,75 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         return_slot: ReturnSlot<ValueRef>,
         args: &[ValueRef],
         then: BasicBlockId,
-        _catch: BasicBlockId,
+        catch: BasicBlockId,
         funclet: Option<&NjFunclet>,
         instance: Option<Instance<'tcx>>,
     ) -> ValueRef {
+        if self.cx.tcx.sess.panic_strategy() == rustc_target::spec::PanicStrategy::Abort {
+            let res = self.call(llty, fn_attrs, fn_abi, llfn, return_slot, args, funclet, instance);
+            self.br(then);
+            return res;
+        }
+        // Plan A (setjmp/longjmp + TLS unwind chain):
+        //   frame.prev = *TLS_HEAD;
+        //   *TLS_HEAD = &frame;
+        //   if setjmp(&frame.jmp_buf) != 0 { goto catch; }
+        //   res = call(...);
+        //   *TLS_HEAD = frame.prev;
+        //   goto then;
+        let head_gid = self.cx.module.borrow_mut().intern_extern_global(crate::unwind::TLS_HEAD_SYM, true, 8);
+        let (_, frame_off) = self.alloc_frame_slot(crate::unwind::UNWIND_FRAME_SIZE, crate::unwind::UNWIND_FRAME_ALIGN);
+        let frame_ptr = self.frame_ptr_expr(frame_off);
+        let prev_l = self.alloc_local(NjTy::Ptr);
+        let sj_l = self.alloc_local(NjTy::I32);
+
+        // prev = *TLS_HEAD
+        self.emit(Op::LocalSet {
+            idx: prev_l,
+            val: Expr::Load {
+                ty: MemType::Ptr,
+                ptr: Box::new(Expr::ExternGlobalAddr(head_gid)),
+                offset: 0,
+                align: 8,
+            },
+        });
+        // frame->prev = prev
+        self.emit(Op::Store {
+            ty: MemType::Ptr,
+            ptr: frame_ptr.clone(),
+            val: Expr::LocalGet(prev_l),
+            offset: 0,
+            align: 8,
+        });
+        // *TLS_HEAD = &frame
+        self.emit(Op::Store {
+            ty: MemType::Ptr,
+            ptr: Expr::ExternGlobalAddr(head_gid),
+            val: frame_ptr.clone(),
+            offset: 0,
+            align: 8,
+        });
+        // sj = setjmp(&frame + UNWIND_FRAME_JMPBUF_OFF)
+        let jmpbuf_ptr = Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(frame_ptr),
+            rhs: Box::new(Expr::Const { ty: NjTy::Ptr, val: ConstVal::I64(crate::unwind::UNWIND_FRAME_JMPBUF_OFF as i64) }),
+            ty: NjTy::Ptr,
+        };
+        self.emit(Op::Setjmp { buf: jmpbuf_ptr, dest: sj_l });
+        // if sj != 0 -> goto catch (longjmp already popped *TLS_HEAD)
+        self.emit(Op::JmpIf { cond: Expr::LocalGet(sj_l), target: catch.0 });
+
         let res = self.call(llty, fn_attrs, fn_abi, llfn, return_slot, args, funclet, instance);
+
+        // Normal return: restore *TLS_HEAD = prev
+        self.emit(Op::Store {
+            ty: MemType::Ptr,
+            ptr: Expr::ExternGlobalAddr(head_gid),
+            val: Expr::LocalGet(prev_l),
+            offset: 0,
+            align: 8,
+        });
         self.br(then);
         res
     }
@@ -922,8 +987,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         let sz = size.bytes().max(1) as u32;
         let al = align.bytes().max(1) as u32;
         let (_, off) = self.alloc_frame_slot(sz, al);
-        let ptr_expr = self.frame_ptr_expr(off);
-        self.new_scalar_val(self.cx.type_ptr(), NjTy::Ptr, ptr_expr)
+        self.cx.alloc_val(ValKind::FramePtr { frame_offset: off }, self.cx.type_ptr())
     }
 
     fn alloca_with_ty(&mut self, layout: TyAndLayout<'tcx>) -> ValueRef {
@@ -1354,10 +1418,32 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
 
     fn set_personality_fn(&mut self, _personality: ValueRef) {}
     fn cleanup_landing_pad(&mut self, _pers_fn: ValueRef) -> (ValueRef, ValueRef) {
-        (self.cx.const_null(self.cx.type_ptr()), self.cx.const_i32(0))
+        let exc_gid = self.cx.module.borrow_mut().intern_extern_global(crate::unwind::TLS_EXC_SYM, true, 8);
+        let exc_e = Expr::Load {
+            ty: MemType::Ptr,
+            ptr: Box::new(Expr::ExternGlobalAddr(exc_gid)),
+            offset: 0,
+            align: 8,
+        };
+        let exc_v = self.new_scalar_val(self.cx.type_ptr(), NjTy::Ptr, exc_e);
+        (exc_v, self.cx.const_i32(0))
     }
     fn filter_landing_pad(&mut self, _pers_fn: ValueRef) {}
-    fn resume(&mut self, _exn0: ValueRef, _exn1: ValueRef) { self.abort_immediate(); }
+    fn resume(&mut self, exn0: ValueRef, _exn1: ValueRef) {
+        let exc_e = self.val_to_expr_as(exn0, NjTy::Ptr);
+        let fidx = self.cx.module.borrow_mut().intern_extern_func(
+            "_Unwind_Resume",
+            CallCSig { params: vec![AbiType::Ptr], ret: AbiType::Void, fixed_args: None },
+        );
+        self.emit(Op::CallC {
+            func_idx: fidx,
+            sig_override: None,
+            args: vec![exc_e],
+            sret_dst: None,
+            ret_local: None,
+        });
+        self.terminate(Op::Unreachable);
+    }
     fn cleanup_pad(&mut self, _parent: Option<ValueRef>, _args: &[ValueRef]) -> NjFunclet { NjFunclet }
     fn cleanup_ret(&mut self, _funclet: &NjFunclet, unwind: Option<BasicBlockId>) {
         if let Some(u) = unwind { self.br(u); } else { self.unreachable(); }

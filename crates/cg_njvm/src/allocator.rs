@@ -277,4 +277,7 @@ pub(crate) fn codegen(
         kind: ExportKind::Function,
         index: idx,
     });
+
+    // Emit Plan A (setjmp/longjmp + TLS chain) unwind runtime once per linked binary
+    crate::unwind::emit_unwind_runtime(module);
 }
