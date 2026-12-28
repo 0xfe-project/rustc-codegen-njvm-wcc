@@ -12,8 +12,8 @@ test = false
 
 [dependencies]
 cg_common = { path = "../cg_common" }
-njvm = { git = "https://github.com/0xfe-project/NJVM.git", rev = "7655a95" }
-njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", rev = "7655a95" }
-njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", rev = "7655a95" }
-codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "7655a95" }
-aot-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "7655a95" }
+njvm = { git = "https://github.com/0xfe-project/NJVM.git", rev = "6ad2e4b" }
+njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", rev = "6ad2e4b" }
+njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", rev = "6ad2e4b" }
+codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "6ad2e4b" }
+aot-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "6ad2e4b" }

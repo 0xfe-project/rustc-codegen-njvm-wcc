@@ -972,14 +972,16 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'tcx> {
     fn codegen_inline_asm(
         &mut self,
         template: &[rustc_ast::InlineAsmTemplatePiece],
-        operands: &[InlineAsmOperandRef<'tcx, Self>],
+        _operands: &[InlineAsmOperandRef<'tcx, Self>],
         options: rustc_ast::InlineAsmOptions,
-        _line_spans: &[Span],
+        line_spans: &[Span],
         _instance: Instance<'_>,
         dest: Option<BasicBlockId>,
         _catch_funclet: Option<(BasicBlockId, Option<&crate::context::NjFunclet>)>,
     ) {
-        // Reconstruct trimmed assembly template text (keeping .nir 100% portable: no raw machine asm in IR)
+        // Keep .nir 100% cross-platform: only allow strictly portable primitive patterns
+        // (empty compiler barrier, pause/yield/fences, ud2/brk trap). Reject all raw arch/OS
+        // assembly (including raw syscalls) with a clear compile error.
         let mut text = String::new();
         for piece in template {
             if let rustc_ast::InlineAsmTemplatePiece::String(s) = piece {
@@ -992,100 +994,45 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'tcx> {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let is_syscall = tokens.first().is_some_and(|t| t == "syscall" || t == "svc #0" || t == "svc 0");
-        if is_syscall {
-            // Map explicit register operands into (nr=0, a0..a5=1..6) using exact typed register enum
-            let reg_slot = |r: rustc_target::asm::InlineAsmRegOrRegClass| -> Option<usize> {
-                use rustc_target::asm::{AArch64InlineAsmReg as A64, InlineAsmReg as Reg, InlineAsmRegOrRegClass as RC, X86InlineAsmReg as X86};
-                match r {
-                    RC::Reg(Reg::X86(X86::ax)) | RC::Reg(Reg::AArch64(A64::x8)) => Some(0),
-                    RC::Reg(Reg::X86(X86::di)) | RC::Reg(Reg::AArch64(A64::x0)) => Some(1),
-                    RC::Reg(Reg::X86(X86::si)) | RC::Reg(Reg::AArch64(A64::x1)) => Some(2),
-                    RC::Reg(Reg::X86(X86::dx)) | RC::Reg(Reg::AArch64(A64::x2)) => Some(3),
-                    RC::Reg(Reg::X86(X86::r10)) | RC::Reg(Reg::AArch64(A64::x3)) => Some(4),
-                    RC::Reg(Reg::X86(X86::r8)) | RC::Reg(Reg::AArch64(A64::x4)) => Some(5),
-                    RC::Reg(Reg::X86(X86::r9)) | RC::Reg(Reg::AArch64(A64::x5)) => Some(6),
-                    _ => None,
-                }
-            };
-            let is_ret_reg = |r: rustc_target::asm::InlineAsmRegOrRegClass| -> bool {
-                use rustc_target::asm::{AArch64InlineAsmReg as A64, InlineAsmReg as Reg, InlineAsmRegOrRegClass as RC, X86InlineAsmReg as X86};
-                matches!(r, RC::Reg(Reg::X86(X86::ax)) | RC::Reg(Reg::AArch64(A64::x0)))
-            };
+        let is_portable_fence = |t: &str| {
+            t == "pause"
+                || t == "yield"
+                || t == "mfence"
+                || t == "lfence"
+                || t == "sfence"
+                || t.starts_with("dmb")
+                || t == "isb"
+        };
+        let is_trap = |t: &str| t == "ud2" || t.starts_with("brk");
 
-            let mut in_slots: [Option<Expr>; 7] = [None, None, None, None, None, None, None];
-            let mut out_place: Option<PlaceRef<'tcx, ValueRef>> = None;
-
-            for op in operands {
-                match op {
-                    InlineAsmOperandRef::In { reg, value } => {
-                        if let Some(slot) = reg_slot(*reg) {
-                            in_slots[slot] = Some(self.val_to_expr_as(value.immediate(), NjTy::I64));
-                        }
-                    }
-                    InlineAsmOperandRef::InOut { reg, in_value, out_place: op_out, .. } => {
-                        if let Some(slot) = reg_slot(*reg) {
-                            in_slots[slot] = Some(self.val_to_expr_as(in_value.immediate(), NjTy::I64));
-                        }
-                        if op_out.is_some() && is_ret_reg(*reg) {
-                            out_place = *op_out;
-                        }
-                    }
-                    InlineAsmOperandRef::Out { reg, place, .. } => {
-                        if place.is_some() && is_ret_reg(*reg) {
-                            out_place = *place;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            let nr_expr = in_slots[0]
-                .take()
-                .unwrap_or(Expr::Const { ty: NjTy::I64, val: ConstVal::I64(0) });
-            let mut max_arg = 0usize;
-            for i in 1..7 {
-                if in_slots[i].is_some() {
-                    max_arg = i;
-                }
-            }
-            let mut sc_args = Vec::with_capacity(max_arg);
-            for i in 1..=max_arg {
-                sc_args.push(
-                    in_slots[i]
-                        .take()
-                        .unwrap_or(Expr::Const { ty: NjTy::I64, val: ConstVal::I64(0) }),
-                );
-            }
-
-            let ret_l = out_place.map(|_| self.alloc_local(NjTy::I64));
-            self.emit(Op::Syscall {
-                nr: nr_expr,
-                args: sc_args,
-                dest: ret_l,
-            });
-            if let (Some(place), Some(rl)) = (out_place, ret_l) {
-                let dst_ty = self.backend_type(place.layout);
-                let dst_sc = self.cx.types.borrow().to_njvm_scalar(dst_ty).unwrap_or(NjTy::I64);
-                let v = self.new_scalar_val(dst_ty, dst_sc, coerce_njvm_expr(Expr::LocalGet(rl), NjTy::I64, dst_sc));
-                self.store(v, place.val.llval, place.val.align);
-            }
-            if options.contains(rustc_ast::InlineAsmOptions::NORETURN) || tokens.iter().any(|t| t == "ud2") {
+        // Strictly reject raw OS syscalls to keep .nir 100% cross-platform.
+        let is_raw_syscall = tokens.iter().any(|t| {
+            t == "syscall" || t == "sysenter" || t == "svc #0" || t == "svc 0" || t == "int 0x80" || t == "int $0x80"
+        });
+        if is_raw_syscall {
+            let span = line_spans.first().copied().unwrap_or(rustc_span::DUMMY_SP);
+            self.cx.tcx.dcx().span_err(
+                span,
+                format!(
+                    "cg_njvm forbids non-portable raw syscall inline assembly (`{}`); use portable C/libc APIs (e.g. `--cfg rustix_use_libc`)",
+                    text.trim()
+                ),
+            );
+            if options.contains(rustc_ast::InlineAsmOptions::NORETURN) {
                 self.terminate(Op::Unreachable);
             } else if let Some(d) = dest {
                 self.br(d);
             }
             return;
         }
+        // Treat `lock ...` memory-barrier idioms (e.g. event-listener's SeqCst fence) as portable Fence.
+        let is_lock_fence = tokens.iter().any(|t| t.starts_with("lock "));
 
-        // Portable primitive patterns: pause / yield / fences / ud2 / empty compiler barrier
-        if tokens.iter().any(|t| t == "ud2" || t.starts_with("brk")) {
+        if tokens.iter().any(|t| is_trap(t)) {
             self.terminate(Op::Unreachable);
             return;
         }
-        if tokens.iter().any(|t| {
-            t == "pause" || t == "yield" || t == "mfence" || t == "lfence" || t == "sfence" || t.starts_with("dmb") || t == "isb"
-        }) {
+        if is_lock_fence || tokens.iter().any(|t| is_portable_fence(t)) {
             self.emit(Op::Atomic {
                 op: njvm_ir::AtomicOp::Fence,
                 width: 0,
