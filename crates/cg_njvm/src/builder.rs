@@ -2,7 +2,8 @@ use std::cmp;
 use std::ops::Deref;
 
 use njvm_ir::{
-    AbiType, AtomicOp, BinaryOp, CallCSig, ConstVal, Expr, MemType, Op, Type as NjTy, UnaryOp,
+    AbiType, AtomicOp, BinaryOp, CallCSig, ConstVal, Expr, GpuBarrierKind, GpuBuiltin, GpuScope,
+    MemType, Op, Type as NjTy, UnaryOp,
 };
 use rustc_abi::{Align, BackendRepr, Scalar, Size, WrappingRange};
 use rustc_ast::expand::typetree::FncTree;
@@ -94,6 +95,68 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         }
     }
 
+    fn try_codegen_gpu_intrinsic(
+        &mut self,
+        name: &str,
+        ret_ty: TypeRef,
+        args: &[ValueRef],
+    ) -> Option<ValueRef> {
+        let builtin = match name {
+            "__njvm_gpu_global_id_x" => Some(GpuBuiltin::GlobalInvocationIdX),
+            "__njvm_gpu_global_id_y" => Some(GpuBuiltin::GlobalInvocationIdY),
+            "__njvm_gpu_global_id_z" => Some(GpuBuiltin::GlobalInvocationIdZ),
+            "__njvm_gpu_local_id_x" => Some(GpuBuiltin::LocalInvocationIdX),
+            "__njvm_gpu_local_id_y" => Some(GpuBuiltin::LocalInvocationIdY),
+            "__njvm_gpu_local_id_z" => Some(GpuBuiltin::LocalInvocationIdZ),
+            "__njvm_gpu_workgroup_id_x" => Some(GpuBuiltin::WorkgroupIdX),
+            "__njvm_gpu_workgroup_id_y" => Some(GpuBuiltin::WorkgroupIdY),
+            "__njvm_gpu_workgroup_id_z" => Some(GpuBuiltin::WorkgroupIdZ),
+            "__njvm_gpu_workgroup_size_x" => Some(GpuBuiltin::WorkgroupSizeX),
+            "__njvm_gpu_workgroup_size_y" => Some(GpuBuiltin::WorkgroupSizeY),
+            "__njvm_gpu_workgroup_size_z" => Some(GpuBuiltin::WorkgroupSizeZ),
+            "__njvm_gpu_num_workgroups_x" => Some(GpuBuiltin::NumWorkgroupsX),
+            "__njvm_gpu_num_workgroups_y" => Some(GpuBuiltin::NumWorkgroupsY),
+            "__njvm_gpu_num_workgroups_z" => Some(GpuBuiltin::NumWorkgroupsZ),
+            "__njvm_gpu_subgroup_id" => Some(GpuBuiltin::SubgroupId),
+            "__njvm_gpu_subgroup_local_id" => Some(GpuBuiltin::SubgroupLocalInvocationId),
+            "__njvm_gpu_subgroup_size" => Some(GpuBuiltin::SubgroupSize),
+            _ => None,
+        };
+        if let Some(b) = builtin {
+            let sc = self.cx.types.borrow().to_njvm_scalar(ret_ty).unwrap_or(NjTy::U32);
+            let e = coerce_njvm_expr(Expr::GpuBuiltin(b), NjTy::U32, sc);
+            return Some(self.new_scalar_val(ret_ty, sc, e));
+        }
+
+        let barrier = match name {
+            "__njvm_gpu_workgroup_barrier" => Some((GpuBarrierKind::Control, GpuScope::Workgroup)),
+            "__njvm_gpu_workgroup_memory_barrier" => Some((GpuBarrierKind::Memory, GpuScope::Workgroup)),
+            "__njvm_gpu_subgroup_barrier" => Some((GpuBarrierKind::Control, GpuScope::Subgroup)),
+            "__njvm_gpu_device_memory_barrier" => Some((GpuBarrierKind::Memory, GpuScope::Device)),
+            _ => None,
+        };
+        if let Some((kind, scope)) = barrier {
+            self.emit(Op::GpuBarrier { kind, scope });
+            return Some(self.cx.alloc_val(ValKind::Zero, ret_ty));
+        }
+
+        if name == "__njvm_gpu_kernel_workgroup_size" {
+            let vals = self.cx.values.borrow();
+            let x = args.first().and_then(|&v| vals.as_u64(v)).unwrap_or(1).max(1) as u32;
+            let y = args.get(1).and_then(|&v| vals.as_u64(v)).unwrap_or(1).max(1) as u32;
+            let z = args.get(2).and_then(|&v| vals.as_u64(v)).unwrap_or(1).max(1) as u32;
+            drop(vals);
+            let fn_name = self.current_fn.clone();
+            let mut m = self.cx.module.borrow_mut();
+            if let Some(&fidx) = m.local_funcs.get(&fn_name) {
+                m.register_gpu_kernel(fidx, &fn_name, [x, y, z]);
+            }
+            return Some(self.cx.alloc_val(ValKind::Zero, ret_ty));
+        }
+
+        None
+    }
+
     pub(crate) fn new_scalar_val(&self, ty: TypeRef, nj_ty: NjTy, expr: Expr) -> ValueRef {
         let idx = self.alloc_local(nj_ty);
         self.emit(Op::LocalSet { idx, val: expr });
@@ -125,8 +188,12 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 _ => (Expr::Const { ty: NjTy::F64, val: ConstVal::f64(f) }, NjTy::F64),
             },
             ValKind::SymbolAddr { name, offset, is_tls } => {
-                let gid = self.cx.module.borrow_mut().intern_extern_global(&name, is_tls, 8);
-                let base = Expr::ExternGlobalAddr(gid);
+                let base = if let Some(&sidx) = self.cx.module.borrow().gpu_shared_map.get(&name) {
+                    Expr::GpuSharedAddr(sidx)
+                } else {
+                    let gid = self.cx.module.borrow_mut().intern_extern_global(&name, is_tls, 8);
+                    Expr::ExternGlobalAddr(gid)
+                };
                 let e = if offset == 0 {
                     base
                 } else {
@@ -1601,6 +1668,11 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
 
         // Check if callee is a direct FuncRef
         let fn_info = self.cx.values.borrow().get(llfn).kind.clone();
+        if let ValKind::FuncRef { ref name, .. } = fn_info {
+            if let Some(gpu_res) = self.try_codegen_gpu_intrinsic(name, ret_ty, args) {
+                return gpu_res;
+            }
+        }
         match fn_info {
             ValKind::FuncRef { name, .. } => {
                 let local_idx = self.cx.module.borrow().local_funcs.get(&name).copied();
@@ -1774,6 +1846,7 @@ impl<'a, 'tcx> StaticBuilderMethods for Builder<'a, 'tcx> {
         }
         let instance = Instance::mono(self.cx.tcx, def_id);
         let sym = self.cx.tcx.symbol_name(instance).name.to_string();
+        self.cx.maybe_register_gpu_shared_static(def_id, &sym);
         let is_tls = self.cx.tcx.is_thread_local_static(def_id);
         let v = self.cx.alloc_val(ValKind::SymbolAddr { name: sym, offset: 0, is_tls }, self.cx.type_ptr());
         self.cx.statics_cache.borrow_mut().insert(def_id, v);

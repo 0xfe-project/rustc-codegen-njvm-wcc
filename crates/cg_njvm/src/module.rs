@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use njvm_ir::{
-    AbiType, CallCSig, ConstVal, DataSegment, Export, ExportKind, Expr, ExternFunc, ExternGlobal,
-    Function, Global, GlobalType, InitExpr, MemoryType, Module, Op, SegmentMode, TargetLayout,
-    Type as NjTy,
+    AbiType, BinaryOp, CallCSig, ConstVal, DataSegment, Export, ExportKind, Expr, ExternFunc,
+    ExternGlobal, Function, Global, GlobalType, GpuKernel, GpuSharedVar, InitExpr, MemType,
+    MemoryType, Module, Op, SegmentMode, TargetLayout, Type as NjTy,
 };
 
 use crate::types::{NjTypeKind, TypeRef, TypeStore};
@@ -50,6 +50,7 @@ pub struct NjvmModule {
     pub static_by_name: HashMap<String, usize>,
     pub anon_counter: u32,
     pub local_exports: BTreeSet<String>,
+    pub gpu_shared_map: HashMap<String, u32>,
 }
 
 impl NjvmModule {
@@ -72,7 +73,48 @@ impl NjvmModule {
             static_by_name: HashMap::new(),
             anon_counter: 0,
             local_exports: BTreeSet::new(),
+            gpu_shared_map: HashMap::new(),
         }
+    }
+
+    pub fn register_gpu_kernel(&mut self, func_idx: u32, name: &str, workgroup_size: [u32; 3]) {
+        if let Some(existing) = self.ir.gpu_kernels.iter_mut().find(|k| k.func_idx == func_idx) {
+            existing.workgroup_size = workgroup_size;
+            return;
+        }
+        self.ir.gpu_kernels.push(GpuKernel {
+            func_idx,
+            name: name.to_string(),
+            workgroup_size,
+        });
+    }
+
+    pub fn register_gpu_shared_var(
+        &mut self,
+        name: &str,
+        elem_ty: NjTy,
+        elem_count: u32,
+        align: u32,
+    ) -> u32 {
+        if let Some(&idx) = self.gpu_shared_map.get(name) {
+            return idx;
+        }
+        let idx = self.ir.gpu_shared_vars.len() as u32;
+        self.ir.gpu_shared_vars.push(GpuSharedVar {
+            name: name.to_string(),
+            elem_ty,
+            elem_count: elem_count.max(1),
+            align,
+        });
+        self.gpu_shared_map.insert(name.to_string(), idx);
+        idx
+    }
+
+    pub fn build_gpu_nir_module(&self) -> Module {
+        let mut m = self.ir.clone();
+        m.target_layout = TargetLayout::gpu64();
+        promote_gpu_frame_slots(&mut m);
+        m
     }
 
     pub fn next_anon_name(&mut self, prefix: &str) -> String {
@@ -376,4 +418,260 @@ pub fn zero_const_expr(ty: NjTy) -> Expr {
         NjTy::V128 => ConstVal::V128([0; 16]),
     };
     Expr::Const { ty, val }
+}
+
+fn mem_type_to_nj_ty(m: MemType) -> NjTy {
+    match m {
+        MemType::I8 => NjTy::I8,
+        MemType::U8 => NjTy::U8,
+        MemType::I16 => NjTy::I16,
+        MemType::U16 => NjTy::U16,
+        MemType::I32 => NjTy::I32,
+        MemType::I64 => NjTy::I64,
+        MemType::F32 => NjTy::F32,
+        MemType::F64 => NjTy::F64,
+        MemType::Ptr => NjTy::Ptr,
+        MemType::V128 => NjTy::V128,
+    }
+}
+
+fn infer_expr_ty(e: &Expr, params: &[NjTy], locals: &[NjTy], m: &Module) -> Option<NjTy> {
+    match e {
+        Expr::Const { ty, .. } => Some(*ty),
+        Expr::Binary { op, ty, .. } => {
+            if matches!(
+                op,
+                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+            ) {
+                Some(NjTy::I32)
+            } else {
+                Some(*ty)
+            }
+        }
+        Expr::Unary { ty, .. } => Some(*ty),
+        Expr::Convert { to, .. } | Expr::Bitcast { to, .. } => Some(*to),
+        Expr::Select { then_val, .. } => infer_expr_ty(then_val, params, locals, m),
+        Expr::Load { ty, .. } => Some(mem_type_to_nj_ty(*ty)),
+        Expr::LocalGet(idx) => {
+            let i = *idx as usize;
+            if i < params.len() {
+                Some(params[i])
+            } else {
+                locals.get(i - params.len()).copied()
+            }
+        }
+        Expr::LocalTee { idx, .. } => {
+            let i = *idx as usize;
+            if i < params.len() {
+                Some(params[i])
+            } else {
+                locals.get(i - params.len()).copied()
+            }
+        }
+        Expr::GlobalGet(idx) => m.globals.get(*idx as usize).map(|g| g.ty.ty),
+        Expr::Call { func_idx, .. } => m
+            .functions
+            .get(*func_idx as usize)
+            .and_then(|f| f.results.first().copied()),
+        Expr::ExternGlobalAddr(_) | Expr::FuncAddr(_) | Expr::GpuSharedAddr(_) | Expr::LabelAddr(_) => {
+            Some(NjTy::Ptr)
+        }
+        Expr::GpuBuiltin(_) => Some(NjTy::U32),
+        _ => None,
+    }
+}
+
+fn coerce_slot_expr(val: Expr, from: NjTy, to: NjTy) -> Expr {
+    if from == to {
+        return val;
+    }
+    let same_bits_float_int = matches!(
+        (from, to),
+        (NjTy::F32, NjTy::I32 | NjTy::U32)
+            | (NjTy::I32 | NjTy::U32, NjTy::F32)
+            | (NjTy::F64, NjTy::I64 | NjTy::U64 | NjTy::Ptr)
+            | (NjTy::I64 | NjTy::U64 | NjTy::Ptr, NjTy::F64)
+    );
+    if same_bits_float_int {
+        Expr::Bitcast {
+            from,
+            to,
+            val: Box::new(val),
+        }
+    } else {
+        Expr::Convert {
+            from,
+            to,
+            val: Box::new(val),
+        }
+    }
+}
+
+fn expr_const_i64(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Const { val: ConstVal::I32(v), .. } => Some(*v as i64),
+        Expr::Const { val: ConstVal::I64(v), .. } => Some(*v),
+        Expr::Convert { val, .. } | Expr::Bitcast { val, .. } => expr_const_i64(val),
+        _ => None,
+    }
+}
+
+fn expr_frame_offset(e: &Expr, offsets: &HashMap<u32, i64>) -> Option<i64> {
+    match e {
+        Expr::LocalGet(idx) => offsets.get(idx).copied(),
+        Expr::Binary { op: BinaryOp::Add, lhs, rhs, .. } => {
+            if let (Some(base), Some(c)) = (expr_frame_offset(lhs, offsets), expr_const_i64(rhs)) {
+                Some(base + c)
+            } else if let (Some(c), Some(base)) = (expr_const_i64(lhs), expr_frame_offset(rhs, offsets)) {
+                Some(base + c)
+            } else {
+                None
+            }
+        }
+        Expr::Binary { op: BinaryOp::Sub, lhs, rhs, .. } => {
+            if let (Some(base), Some(c)) = (expr_frame_offset(lhs, offsets), expr_const_i64(rhs)) {
+                Some(base - c)
+            } else {
+                None
+            }
+        }
+        Expr::Convert { val, .. } | Expr::Bitcast { val, .. } => expr_frame_offset(val, offsets),
+        _ => None,
+    }
+}
+
+/// Promote non-escaping `__wcc_frame_*` stack-alloca slots into NJVM-IR locals so GPU
+/// kernels never dereference a host-side `ExternGlobalAddr` frame buffer (and recursive
+/// device functions automatically save/restore promoted locals on the Shady call stack).
+fn promote_gpu_frame_slots(m: &mut Module) {
+    let frame_gids: BTreeSet<u32> = m
+        .extern_globals
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.name.starts_with("__wcc_frame_"))
+        .map(|(i, _)| i as u32)
+        .collect();
+    if frame_gids.is_empty() {
+        return;
+    }
+
+    let m_snapshot = m.clone();
+    for func in &mut m.functions {
+        let frame_loc = match func.body.first() {
+            Some(Op::LocalSet {
+                idx,
+                val: Expr::ExternGlobalAddr(gid),
+            }) if frame_gids.contains(gid) => *idx,
+            _ => continue,
+        };
+
+        // 1. Fixed-point discovery of locals that always hold a constant offset from frame_loc.
+        let mut assign_counts: HashMap<u32, usize> = HashMap::new();
+        for op in &func.body {
+            if let Op::LocalSet { idx, .. } = op {
+                *assign_counts.entry(*idx).or_insert(0) += 1;
+            }
+        }
+        let mut offsets: HashMap<u32, i64> = HashMap::new();
+        offsets.insert(frame_loc, 0);
+        for _ in 0..8 {
+            let mut changed = false;
+            for op in &func.body {
+                if let Op::LocalSet { idx, val } = op {
+                    if *idx == frame_loc || assign_counts.get(idx).copied().unwrap_or(0) != 1 {
+                        continue;
+                    }
+                    if !offsets.contains_key(idx) {
+                        if let Some(off) = expr_frame_offset(val, &offsets) {
+                            offsets.insert(*idx, off);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // 2. Allocate one NJVM-IR local per accessed constant frame byte offset.
+        let mut slot_locals: HashMap<i64, (u32, NjTy)> = HashMap::new();
+        let param_count = func.params.len() as u32;
+        let alloc_slot = |off: i64, ty: NjTy, locals: &mut Vec<NjTy>, map: &mut HashMap<i64, (u32, NjTy)>| -> (u32, NjTy) {
+            if let Some(&existing) = map.get(&off) {
+                return existing;
+            }
+            let idx = param_count + (locals.len() as u32);
+            locals.push(ty);
+            map.insert(off, (idx, ty));
+            (idx, ty)
+        };
+
+        fn rewrite_expr_loads(
+            e: &mut Expr,
+            offsets: &HashMap<u32, i64>,
+            locals: &mut Vec<NjTy>,
+            slot_locals: &mut HashMap<i64, (u32, NjTy)>,
+            param_count: u32,
+        ) {
+            if let Expr::Load { ty, ptr, offset, .. } = e {
+                if let Some(base_off) = expr_frame_offset(ptr, offsets) {
+                    let eff_off = base_off + (*offset as i64);
+                    let load_ty = mem_type_to_nj_ty(*ty);
+                    let (slot_idx, slot_ty) = if let Some(&existing) = slot_locals.get(&eff_off) {
+                        existing
+                    } else {
+                        let idx = param_count + (locals.len() as u32);
+                        locals.push(load_ty);
+                        slot_locals.insert(eff_off, (idx, load_ty));
+                        (idx, load_ty)
+                    };
+                    *e = coerce_slot_expr(Expr::LocalGet(slot_idx), slot_ty, load_ty);
+                    return;
+                }
+            }
+            e.visit_operands_mut(&mut |child| {
+                rewrite_expr_loads(child, offsets, locals, slot_locals, param_count);
+            });
+        }
+
+        // First pass: rewrite all Store and Load operations targeting known frame offsets.
+        let mut new_body = Vec::with_capacity(func.body.len());
+        for (i, mut op) in func.body.drain(..).enumerate() {
+            if i == 0 {
+                // Drop the initial frame_loc = ExternGlobalAddr(__wcc_frame_*)
+                continue;
+            }
+            if let Op::LocalSet { idx, .. } = &op {
+                if *idx != frame_loc && offsets.contains_key(idx) {
+                    // Derived frame-pointer local; drop its definition (all uses rewritten below).
+                    continue;
+                }
+            }
+            if let Op::Store { ty, ptr, mut val, offset, align } = op {
+                rewrite_expr_loads(&mut val, &offsets, &mut func.locals, &mut slot_locals, param_count);
+                if let Some(base_off) = expr_frame_offset(&ptr, &offsets) {
+                    let eff_off = base_off + (offset as i64);
+                    let store_ty = mem_type_to_nj_ty(ty);
+                    let val_ty = infer_expr_ty(&val, &func.params, &func.locals, &m_snapshot)
+                        .unwrap_or(store_ty);
+                    let (slot_idx, slot_ty) = alloc_slot(eff_off, store_ty, &mut func.locals, &mut slot_locals);
+                    new_body.push(Op::LocalSet {
+                        idx: slot_idx,
+                        val: coerce_slot_expr(val, val_ty, slot_ty),
+                    });
+                } else {
+                    let mut ptr_mut = ptr;
+                    rewrite_expr_loads(&mut ptr_mut, &offsets, &mut func.locals, &mut slot_locals, param_count);
+                    new_body.push(Op::Store { ty, ptr: ptr_mut, val, offset, align });
+                }
+                continue;
+            }
+            njvm_ir::computed_goto::for_each_expr_mut(&mut op, &mut |e| {
+                rewrite_expr_loads(e, &offsets, &mut func.locals, &mut slot_locals, param_count);
+            });
+            new_body.push(op);
+        }
+        func.body = new_body;
+    }
 }

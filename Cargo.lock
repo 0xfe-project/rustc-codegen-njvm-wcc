@@ -11,7 +11,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 [[package]]
 name = "aot-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=6ad2e4b#6ad2e4b787d83810e338b805dc28febf4d1d3de0"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=3424838#34248387bde7f668409265d513b88396a7edb648"
 dependencies = [
  "codegen-core",
 ]
@@ -32,7 +32,7 @@ version = "0.1.0"
 [[package]]
 name = "codegen-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=6ad2e4b#6ad2e4b787d83810e338b805dc28febf4d1d3de0"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=3424838#34248387bde7f668409265d513b88396a7edb648"
 dependencies = [
  "njvm-ir",
  "njvm-tracked-alloc",
@@ -61,16 +61,28 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "njvm"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=6ad2e4b#6ad2e4b787d83810e338b805dc28febf4d1d3de0"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=3424838#34248387bde7f668409265d513b88396a7edb648"
 dependencies = [
  "codegen-core",
  "njvm-ir",
 ]
 
 [[package]]
+name = "njvm-gpu"
+version = "0.1.0"
+
+[[package]]
+name = "njvm-gpu-lower"
+version = "0.9.3"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=3424838#34248387bde7f668409265d513b88396a7edb648"
+dependencies = [
+ "njvm-ir",
+]
+
+[[package]]
 name = "njvm-io"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=6ad2e4b#6ad2e4b787d83810e338b805dc28febf4d1d3de0"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=3424838#34248387bde7f668409265d513b88396a7edb648"
 dependencies = [
  "njvm-ir",
  "njvm-link",
@@ -79,7 +91,7 @@ dependencies = [
 [[package]]
 name = "njvm-ir"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=6ad2e4b#6ad2e4b787d83810e338b805dc28febf4d1d3de0"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=3424838#34248387bde7f668409265d513b88396a7edb648"
 dependencies = [
  "njvm-tracked-alloc",
 ]
@@ -87,7 +99,7 @@ dependencies = [
 [[package]]
 name = "njvm-link"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=6ad2e4b#6ad2e4b787d83810e338b805dc28febf4d1d3de0"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=3424838#34248387bde7f668409265d513b88396a7edb648"
 dependencies = [
  "njvm-ir",
  "njvm-tracked-alloc",
@@ -96,9 +108,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "njvm-spirv"
+version = "0.9.3"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=3424838#34248387bde7f668409265d513b88396a7edb648"
+dependencies = [
+ "njvm-gpu-lower",
+ "njvm-io",
+ "njvm-ir",
+]
+
+[[package]]
 name = "njvm-tracked-alloc"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=6ad2e4b#6ad2e4b787d83810e338b805dc28febf4d1d3de0"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=3424838#34248387bde7f668409265d513b88396a7edb648"
 
 [[package]]
 name = "proc-macro2"
@@ -146,8 +168,10 @@ dependencies = [
  "cg_common",
  "codegen-core",
  "njvm",
+ "njvm-gpu-lower",
  "njvm-io",
  "njvm-ir",
+ "njvm-spirv",
 ]
 
 [[package]]

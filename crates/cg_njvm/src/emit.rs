@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use cg_common::{NjvmOptLevel, emit_nir_path};
+use cg_common::{NjvmOptLevel, emit_nir_path, emit_spirv_path, gpu_kernel_filter};
 use codegen_core::{
     ExternSymbolKind, RelocTarget, SectionId, StaticDataInput, SymbolKind, SymbolLinkage,
     TargetSpec,
@@ -30,11 +30,93 @@ pub(crate) fn codegen(
     let mut njvm_mod = module.module_llvm;
     njvm_mod.finalize_all_functions();
 
+    let has_gpu_kernels = !njvm_mod.ir.gpu_kernels.is_empty();
+
     if let Some(nir_path) = emit_nir_path() {
-        let nir_mod = njvm_mod.build_portable_nir_module();
+        let nir_mod = if has_gpu_kernels {
+            njvm_mod.build_gpu_nir_module()
+        } else {
+            njvm_mod.build_portable_nir_module()
+        };
         let nir_bytes = njvm_io::write_module(&nir_mod);
         fs::write(&nir_path, &nir_bytes)
             .unwrap_or_else(|e| panic!("cg_njvm: failed to write {}: {e}", nir_path.display()));
+    }
+
+    if let Some(spv_path) = emit_spirv_path() {
+        if has_gpu_kernels {
+            let gpu_nir = njvm_mod.build_gpu_nir_module();
+            njvm_ir::verify_module(&gpu_nir).unwrap_or_else(|e| {
+                panic!("cg_njvm: GPU IR verification failed for {}: {e:?}", module.name)
+            });
+            let gpu_mod = njvm_gpu_lower::lower_module_to_gpu(
+                &gpu_nir,
+                &njvm_gpu_lower::LowerOptions::default(),
+            )
+            .unwrap_or_else(|e| {
+                panic!("cg_njvm: njvm-gpu-lower failed for {}: {e}", module.name)
+            });
+            njvm_gpu_lower::verify_gpu_module(&gpu_mod).unwrap_or_else(|e| {
+                panic!("cg_njvm: verify_gpu_module failed for {}: {e}", module.name)
+            });
+
+            let filter = gpu_kernel_filter();
+            let treat_as_dir = spv_path.is_dir()
+                || (filter.is_none()
+                    && spv_path.extension().and_then(|e| e.to_str()) != Some("spv"));
+
+            if treat_as_dir {
+                fs::create_dir_all(&spv_path).unwrap_or_else(|e| {
+                    panic!("cg_njvm: failed to create {}: {e}", spv_path.display())
+                });
+                for (idx, k) in gpu_mod.kernels.iter().enumerate() {
+                    let spv_bytes = njvm_spirv::emit_kernel_spirv(&gpu_mod, idx).unwrap_or_else(|e| {
+                        panic!("cg_njvm: njvm-spirv failed for kernel '{}': {e}", k.name)
+                    });
+                    let out_file = spv_path.join(format!("{}.spv", k.name));
+                    fs::write(&out_file, &spv_bytes).unwrap_or_else(|e| {
+                        panic!("cg_njvm: failed to write {}: {e}", out_file.display())
+                    });
+                }
+            } else {
+                let idx = match filter.as_deref() {
+                    Some(name) => gpu_mod
+                        .kernels
+                        .iter()
+                        .position(|k| k.name == name)
+                        .unwrap_or_else(|| {
+                            panic!("cg_njvm: GPU kernel '{name}' not found in {}", module.name)
+                        }),
+                    None => 0,
+                };
+                let spv_bytes = njvm_spirv::emit_kernel_spirv(&gpu_mod, idx).unwrap_or_else(|e| {
+                    panic!("cg_njvm: njvm-spirv failed for {}: {e}", module.name)
+                });
+                if let Some(parent) = spv_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::write(&spv_path, &spv_bytes).unwrap_or_else(|e| {
+                    panic!("cg_njvm: failed to write {}: {e}", spv_path.display())
+                });
+            }
+        }
+    }
+
+    if has_gpu_kernels {
+        let obj_bytes = emit_empty_elf64_object();
+        let obj_path: PathBuf = cgcx.output_filenames.temp_path_ext_for_cgu("o", &module.name);
+        fs::write(&obj_path, &obj_bytes)
+            .unwrap_or_else(|e| panic!("cg_njvm: failed to write {}: {e}", obj_path.display()));
+        return CompiledModule {
+            name: module.name,
+            kind: ModuleKind::Regular,
+            object: Some(obj_path),
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+            global_asm_object: None,
+        };
     }
 
     let mut sections: Vec<StaticDataInput> = Vec::new();
@@ -183,4 +265,52 @@ pub(crate) fn codegen(
         llvm_ir: None,
         global_asm_object: None,
     }
+}
+
+/// Minimal valid ELF64 relocatable object (`ET_REL`) emitted as a placeholder when a CGU
+/// contains GPU kernels compiled to `.nir` / `.spv` rather than x86_64 native code.
+fn emit_empty_elf64_object() -> Vec<u8> {
+    let shstrtab: &[u8] = b" .note.GNU-stack .shstrtab ";
+    let shstr_off: u64 = 64;
+    let shstr_len: u64 = shstrtab.len() as u64;
+    let shoff: u64 = (shstr_off + shstr_len + 7) & !7;
+    let mut out = Vec::with_capacity((shoff as usize) + 3 * 64);
+    out.extend_from_slice(&[
+        0x7f, b'E', b'L', b'F', 2, 1, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    out.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
+    out.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    out.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    out.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+    out.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+    out.extend_from_slice(&shoff.to_le_bytes()); // e_shoff
+    out.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    out.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+    out.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    out.extend_from_slice(&3u16.to_le_bytes()); // e_shnum
+    out.extend_from_slice(&2u16.to_le_bytes()); // e_shstrndx
+    out.extend_from_slice(shstrtab);
+    out.resize(shoff as usize, 0);
+    // Section 0: SHT_NULL
+    out.resize(out.len() + 64, 0);
+    // Section 1: .note.GNU-stack (SHT_PROGBITS = 1)
+    let mut push_shdr = |name: u32, ty: u32, off: u64, sz: u64, align: u64| {
+        out.extend_from_slice(&name.to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes()); // flags
+        out.extend_from_slice(&0u64.to_le_bytes()); // addr
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // link
+        out.extend_from_slice(&0u32.to_le_bytes()); // info
+        out.extend_from_slice(&align.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes()); // entsize
+    };
+    push_shdr(1, 1, shstr_off, 0, 1);
+    // Section 2: .shstrtab (SHT_STRTAB = 3)
+    push_shdr(17, 3, shstr_off, shstr_len, 1);
+    out
 }

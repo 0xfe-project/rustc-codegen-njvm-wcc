@@ -353,6 +353,11 @@ impl<'tcx> StaticCodegenMethods for CodegenCx<'tcx> {
     fn codegen_static(&mut self, def_id: DefId) {
         let instance = Instance::mono(self.tcx, def_id);
         let sym = self.tcx.symbol_name(instance).name.to_string();
+        if self.maybe_register_gpu_shared_static(def_id, &sym) {
+            let val = self.alloc_val(ValKind::SymbolAddr { name: sym, offset: 0, is_tls: false }, self.type_ptr());
+            self.statics_cache.borrow_mut().insert(def_id, val);
+            return;
+        }
         let is_tls = self.tcx.is_thread_local_static(def_id);
         let linkage = self.tcx.codegen_fn_attrs(def_id).linkage;
         let is_weak = matches!(

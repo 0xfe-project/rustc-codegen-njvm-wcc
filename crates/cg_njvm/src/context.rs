@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use njvm_ir::{AbiType, CallCSig};
+use njvm_ir::{AbiType, CallCSig, Type as NjTy};
 use rustc_codegen_ssa::traits::*;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
@@ -61,6 +61,87 @@ impl<'tcx> CodegenCx<'tcx> {
 
     pub fn alloc_val(&self, kind: ValKind, ty: TypeRef) -> ValueRef {
         self.values.borrow_mut().alloc(kind, ty)
+    }
+
+    /// Parse `.njvm.gpu.kernel.XxYxZ` link_section into `[x, y, z]`.
+    pub fn parse_gpu_kernel_section(sec: &str) -> Option<[u32; 3]> {
+        let rest = sec.strip_prefix(".njvm.gpu.kernel.")?;
+        let mut parts = rest.split('x');
+        let x: u32 = parts.next()?.parse().ok()?;
+        let y: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let z: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+        Some([x.max(1), y.max(1), z.max(1)])
+    }
+
+    /// Check if a static has `.njvm.gpu.shared` link_section and register it as a GpuSharedVar.
+    pub fn maybe_register_gpu_shared_static(&self, def_id: DefId, symbol_name: &str) -> bool {
+        let attrs = self.tcx.codegen_fn_attrs(def_id);
+        let Some(sec) = attrs.link_section else {
+            return false;
+        };
+        if !sec.as_str().starts_with(".njvm.gpu.shared") {
+            return false;
+        }
+        if self.module.borrow().gpu_shared_map.contains_key(symbol_name) {
+            return true;
+        }
+        let mut ty = self.tcx.normalize_erasing_regions(
+            self.typing_env(),
+            self.tcx.type_of(def_id).instantiate_identity(),
+        );
+        let total_layout = self.tcx.layout_of(self.typing_env().as_query_input(ty)).ok();
+        let align = total_layout.map_or(4, |l| l.align.bytes() as u32).max(1);
+        let total_bytes = total_layout.map_or(4, |l| l.size.bytes() as u32).max(1);
+
+        // Peel wrapper ADTs (SharedArray -> UnsafeCell -> MaybeUninit -> ManuallyDrop -> [T; N]).
+        for _ in 0..8 {
+            match ty.kind() {
+                ty::Adt(adt_def, args) => {
+                    let mut next_ty = None;
+                    for field in adt_def.all_fields() {
+                        let fty = self.tcx.normalize_erasing_regions(
+                            self.typing_env(),
+                            field.ty(self.tcx, *args),
+                        );
+                        let is_zst = self
+                            .tcx
+                            .layout_of(self.typing_env().as_query_input(fty))
+                            .map(|l| l.is_zst())
+                            .unwrap_or(false);
+                        if !is_zst {
+                            next_ty = Some(fty);
+                            break;
+                        }
+                    }
+                    if let Some(nt) = next_ty {
+                        ty = nt;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        let (elem_ty, elem_count) = match ty.kind() {
+            ty::Array(elem, len_const) => {
+                let count = len_const.try_to_target_usize(self.tcx).unwrap_or(1) as u32;
+                let et = rust_scalar_to_njvm_ty(*elem).unwrap_or(NjTy::U32);
+                (et, count.max(1))
+            }
+            _ => {
+                if let Some(et) = rust_scalar_to_njvm_ty(ty) {
+                    (et, 1)
+                } else {
+                    (NjTy::U32, total_bytes.div_ceil(4).max(1))
+                }
+            }
+        };
+
+        self.module
+            .borrow_mut()
+            .register_gpu_shared_var(symbol_name, elem_ty, elem_count, align);
+        true
     }
 
     pub fn call_c_sig_from_fn_ty(&self, fn_ty: TypeRef, fixed_args: Option<u32>) -> CallCSig {
@@ -209,6 +290,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'tcx> {
         _visibility: Visibility,
         symbol_name: &str,
     ) {
+        self.maybe_register_gpu_shared_static(def_id, symbol_name);
         let is_tls = self.tcx.is_thread_local_static(def_id);
         let v = self.alloc_val(
             ValKind::SymbolAddr {
@@ -238,11 +320,18 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'tcx> {
                 | rustc_attr_ir::Linkage::WeakAny
                 | rustc_attr_ir::Linkage::WeakODR
         );
-        {
+        let func_idx = {
             let types = self.types.borrow();
             self.module
                 .borrow_mut()
-                .declare_local_fn(symbol_name, fn_ty, &types, is_local, is_weak);
+                .declare_local_fn(symbol_name, fn_ty, &types, is_local, is_weak)
+        };
+        if let Some(sec) = self.tcx.codegen_fn_attrs(instance.def_id()).link_section {
+            if let Some(wg) = Self::parse_gpu_kernel_section(sec.as_str()) {
+                self.module
+                    .borrow_mut()
+                    .register_gpu_kernel(func_idx, symbol_name, wg);
+            }
         }
         let val = self.alloc_val(
             ValKind::FuncRef {
@@ -280,5 +369,32 @@ impl<'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'tcx> {
 
     fn mangled_name(&self, instance: Instance<'tcx>) -> String {
         self.tcx.symbol_name(instance).name.to_string()
+    }
+}
+
+fn rust_scalar_to_njvm_ty<'tcx>(ty: Ty<'tcx>) -> Option<NjTy> {
+    match ty.kind() {
+        ty::Bool => Some(NjTy::U8),
+        ty::Int(i) => Some(match i {
+            ty::IntTy::I8 => NjTy::I8,
+            ty::IntTy::I16 => NjTy::I16,
+            ty::IntTy::I32 => NjTy::I32,
+            ty::IntTy::I64 | ty::IntTy::Isize => NjTy::I64,
+            ty::IntTy::I128 => return None,
+        }),
+        ty::Uint(u) => Some(match u {
+            ty::UintTy::U8 => NjTy::U8,
+            ty::UintTy::U16 => NjTy::U16,
+            ty::UintTy::U32 => NjTy::U32,
+            ty::UintTy::U64 | ty::UintTy::Usize => NjTy::U64,
+            ty::UintTy::U128 => return None,
+        }),
+        ty::Float(f) => Some(match f {
+            ty::FloatTy::F32 => NjTy::F32,
+            ty::FloatTy::F64 => NjTy::F64,
+            _ => return None,
+        }),
+        ty::RawPtr(..) | ty::Ref(..) | ty::FnPtr(..) => Some(NjTy::Ptr),
+        _ => None,
     }
 }

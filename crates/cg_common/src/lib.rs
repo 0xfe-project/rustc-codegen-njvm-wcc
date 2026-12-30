@@ -37,6 +37,22 @@ pub fn emit_nir_path() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Optional output path (single `.spv` file or directory for multi-kernel output)
+/// to run `.nir -> njvm-gpu-lower -> njvm-spirv -> .spv`.
+pub fn emit_spirv_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("CG_NJVM_EMIT_SPIRV")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Optional kernel name filter when emitting a single `.spv` via `CG_NJVM_EMIT_SPIRV`.
+pub fn gpu_kernel_filter() -> Option<String> {
+    std::env::var("CG_NJVM_GPU_KERNEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Whether to stamp emitted `.nir` with `TargetLayout::portable64()` so the same
 /// `.nir` runs unmodified on Linux, Windows, and macOS `njvm-jit`.
 pub fn emit_portable_nir() -> bool {
