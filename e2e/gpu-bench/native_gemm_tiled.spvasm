@@ -1,0 +1,148 @@
+; Hand-written native SPIR-V 1.5 baseline: 16x16 tiled f32 GEMM
+               OpCapability Shader
+               OpCapability Int64
+               OpCapability PhysicalStorageBufferAddresses
+               OpMemoryModel PhysicalStorageBuffer64 GLSL450
+               OpEntryPoint GLCompute %main "gemm_tiled" %pc %gid %lid %shA %shB
+               OpExecutionMode %main LocalSize 16 16 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %lid BuiltIn LocalInvocationId
+               OpDecorate %PC Block
+               OpMemberDecorate %PC 0 Offset 0
+               OpMemberDecorate %PC 1 Offset 8
+               OpMemberDecorate %PC 2 Offset 16
+               OpMemberDecorate %PC 3 Offset 24
+               OpMemberDecorate %PC 4 Offset 32
+               OpMemberDecorate %PC 5 Offset 40
+               OpMemberDecorate %PC 6 Offset 44
+               OpDecorate %RoF32 Block
+               OpMemberDecorate %RoF32 0 Offset 0
+               OpMemberDecorate %RoF32 0 NonWritable
+               OpDecorate %RwF32 Block
+               OpMemberDecorate %RwF32 0 Offset 0
+       %void = OpTypeVoid
+     %fn_ty  = OpTypeFunction %void
+       %bool = OpTypeBool
+        %u32 = OpTypeInt 32 0
+        %u64 = OpTypeInt 64 0
+        %f32 = OpTypeFloat 32
+      %uvec3 = OpTypeVector %u32 3
+         %PC = OpTypeStruct %u64 %u32 %u64 %u32 %u64 %u32 %u32
+      %p_pc  = OpTypePointer PushConstant %PC
+     %p_pc64 = OpTypePointer PushConstant %u64
+     %p_pc32 = OpTypePointer PushConstant %u32
+      %p_in  = OpTypePointer Input %uvec3
+       %c256 = OpConstant %u32 256
+     %arr256 = OpTypeArray %f32 %c256
+     %p_wg_a = OpTypePointer Workgroup %arr256
+     %p_wg_e = OpTypePointer Workgroup %f32
+      %RoF32 = OpTypeStruct %f32
+      %RwF32 = OpTypeStruct %f32
+    %p_ro_st = OpTypePointer PhysicalStorageBuffer %RoF32
+    %p_ro_el = OpTypePointer PhysicalStorageBuffer %f32
+    %p_rw_st = OpTypePointer PhysicalStorageBuffer %RwF32
+    %p_rw_el = OpTypePointer PhysicalStorageBuffer %f32
+         %pc = OpVariable %p_pc PushConstant
+        %gid = OpVariable %p_in Input
+        %lid = OpVariable %p_in Input
+        %shA = OpVariable %p_wg_a Workgroup
+        %shB = OpVariable %p_wg_a Workgroup
+         %c0 = OpConstant %u32 0
+         %c1 = OpConstant %u32 1
+         %c2 = OpConstant %u32 2
+         %c4 = OpConstant %u32 4
+         %c6 = OpConstant %u32 6
+        %c16 = OpConstant %u32 16
+      %c4_64 = OpConstant %u64 4
+      %scope = OpConstant %u32 2
+        %sem = OpConstant %u32 264
+         %f0 = OpConstant %f32 0
+       %main = OpFunction %void None %fn_ty
+      %entry = OpLabel
+     %gv     = OpLoad %uvec3 %gid
+     %col    = OpCompositeExtract %u32 %gv 0
+     %row    = OpCompositeExtract %u32 %gv 1
+     %lv     = OpLoad %uvec3 %lid
+     %lx     = OpCompositeExtract %u32 %lv 0
+     %ly     = OpCompositeExtract %u32 %lv 1
+     %p_a    = OpAccessChain %p_pc64 %pc %c0
+     %a_base = OpLoad %u64 %p_a
+     %p_b    = OpAccessChain %p_pc64 %pc %c2
+     %b_base = OpLoad %u64 %p_b
+     %p_c    = OpAccessChain %p_pc64 %pc %c4
+     %c_base = OpLoad %u64 %p_c
+     %p_n    = OpAccessChain %p_pc32 %pc %c6
+     %n      = OpLoad %u32 %p_n
+     %tiles  = OpUDiv %u32 %n %c16
+     %ly16   = OpIMul %u32 %ly %c16
+     %sh_idx = OpIAdd %u32 %ly16 %lx
+     %shA_wr = OpAccessChain %p_wg_e %shA %sh_idx
+     %shB_wr = OpAccessChain %p_wg_e %shB %sh_idx
+     %row_n  = OpIMul %u32 %row %n
+     %n64    = OpUConvert %u64 %n
+               OpBranch %t_hdr
+      %t_hdr = OpLabel
+     %t      = OpPhi %u32 %c0 %entry %t_next %t_cont
+     %acc    = OpPhi %f32 %f0 %entry %acc_inner %t_cont
+     %t_cond = OpULessThan %bool %t %tiles
+               OpLoopMerge %t_after %t_cont None
+               OpBranchConditional %t_cond %t_body %t_after
+     %t_body = OpLabel
+     %kbase  = OpIMul %u32 %t %c16
+     %ak     = OpIAdd %u32 %kbase %lx
+     %a_idx  = OpIAdd %u32 %row_n %ak
+     %a_i64  = OpUConvert %u64 %a_idx
+     %a_off  = OpIMul %u64 %a_i64 %c4_64
+     %a_addr = OpIAdd %u64 %a_base %a_off
+     %ap_st  = OpConvertUToPtr %p_ro_st %a_addr
+     %ap_el  = OpAccessChain %p_ro_el %ap_st %c0
+     %av     = OpLoad %f32 %ap_el Aligned 4
+               OpStore %shA_wr %av
+     %bk     = OpIAdd %u32 %kbase %ly
+     %bk_n   = OpIMul %u32 %bk %n
+     %b_idx  = OpIAdd %u32 %bk_n %col
+     %b_i64  = OpUConvert %u64 %b_idx
+     %b_off  = OpIMul %u64 %b_i64 %c4_64
+     %b_addr = OpIAdd %u64 %b_base %b_off
+     %bp_st  = OpConvertUToPtr %p_ro_st %b_addr
+     %bp_el  = OpAccessChain %p_ro_el %bp_st %c0
+     %bv     = OpLoad %f32 %bp_el Aligned 4
+               OpStore %shB_wr %bv
+               OpControlBarrier %scope %scope %sem
+               OpBranch %k_hdr
+      %k_hdr = OpLabel
+     %k      = OpPhi %u32 %c0 %t_body %k_next %k_cont
+     %acc_inner = OpPhi %f32 %acc %t_body %acc_k %k_cont
+     %k_cond = OpULessThan %bool %k %c16
+               OpLoopMerge %k_after %k_cont None
+               OpBranchConditional %k_cond %k_body %k_after
+     %k_body = OpLabel
+     %sa_i   = OpIAdd %u32 %ly16 %k
+     %sa_p   = OpAccessChain %p_wg_e %shA %sa_i
+     %sa_v   = OpLoad %f32 %sa_p
+     %k16    = OpIMul %u32 %k %c16
+     %sb_i   = OpIAdd %u32 %k16 %lx
+     %sb_p   = OpAccessChain %p_wg_e %shB %sb_i
+     %sb_v   = OpLoad %f32 %sb_p
+     %prod   = OpFMul %f32 %sa_v %sb_v
+     %acc_k  = OpFAdd %f32 %acc_inner %prod
+               OpBranch %k_cont
+     %k_cont = OpLabel
+     %k_next = OpIAdd %u32 %k %c1
+               OpBranch %k_hdr
+    %k_after = OpLabel
+               OpControlBarrier %scope %scope %sem
+               OpBranch %t_cont
+     %t_cont = OpLabel
+     %t_next = OpIAdd %u32 %t %c1
+               OpBranch %t_hdr
+    %t_after = OpLabel
+     %c_idx  = OpIAdd %u32 %row_n %col
+     %c_i64  = OpUConvert %u64 %c_idx
+     %c_off  = OpIMul %u64 %c_i64 %c4_64
+     %c_addr = OpIAdd %u64 %c_base %c_off
+     %cp_st  = OpConvertUToPtr %p_rw_st %c_addr
+     %cp_el  = OpAccessChain %p_rw_el %cp_st %c0
+               OpStore %cp_el %acc Aligned 4
+               OpReturn
+               OpFunctionEnd

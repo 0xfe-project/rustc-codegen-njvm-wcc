@@ -57,14 +57,20 @@ pub fn reduce_sum(inp: Buffer<i32>, mut out: BufferMut<i32>) {
 - **Full Shady-style Restructurizer (`njvm-gpu-lower`)**: eliminates irreducible loops, lowers device-side recursion onto a private call stack, converts function pointers into switch-table dispatch, and reconverges divergent barriers — while rejecting unsupported host ops (`Setjmp`/`Longjmp`/`GotoIndirect`/`CallC`) at compile time.
 - **Dual Native Backends**: `CG_NJVM_EMIT_SPIRV=out.spv` emits validated SPIR-V 1.5; `CG_NJVM_EMIT_METAL=out.metal` emits native MSL 3.x with zero MoltenVK.
 
-### CPU vs GPU Benchmark (`f32` GEMM, Zero-`unsafe` Rust Kernel)
+### GPU Benchmarks (Zero-`unsafe` Rust vs Native Hand-Written Shaders & CPU)
 
-Measured on the same naive `O(N^3)` `f32` matrix multiplication kernel (`gemm_f32`, compiled from zero-`unsafe` Rust to `.nir` + `.spv` + `.metal` in **26.8 ms**; 0 mismatch vs `clang -O3` reference):
+With reducible-CFG structured codegen (`njvm-gpu-lower`), local-slot optimization, and checked buffer views, zero-`unsafe` Rust kernels match hand-written native Vulkan SPIR-V (**0.81×–1.04×**) on **NVIDIA RTX 3080** (Vulkan 1.4.303, `./e2e/gpu-bench/run.sh`, warmup=2, iters=5, median):
 
-| Matrix Size | Intel i5-12600KF (`clang -O3`, 1T) | Apple M4 CPU (`clang -O3`, 1T) | Apple M4 GPU (Native Metal, pure kernel) | NVIDIA RTX 3080 (Vulkan SPIR-V, pure kernel) | Speedup (RTX 3080 vs i5 / M4 CPU) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **512 × 512** (268M FLOPs) | 149.25 ms | 90.25 ms | **27.80 ms** (3.25× vs M4 CPU) | **2.12 ms** | **70.5×** / **42.6×** |
-| **1024 × 1024** (2.15G FLOPs) | 3,662.20 ms | 806.31 ms | **219.22 ms** (3.68× vs M4 CPU) | **14.80 ms** | **247.4×** / **54.5×** |
+| Workload | NJVM (Zero-`unsafe` Rust) | Native Hand-Written SPIR-V | NJVM / Native | Max Error vs CPU Ref |
+| :--- | ---: | ---: | ---: | :--- |
+| **`gemm_naive`** (1024 × 1024 `f32`, 2.15G FLOPs) | **5.44 ms** (min 5.40 ms) | 5.22 ms (min 5.18 ms) | **1.04×** | `0.000006` |
+| **`gemm_tiled`** (1024 × 1024, 16×16 `Shared`) | **4.84 ms** (min 4.73 ms) | 5.08 ms (min 5.01 ms) | **0.95×** | `0.000006` |
+| **`attention_tiled`** (Flash-style, H=16, S=512, D=32) | **0.89 ms** (min 0.89 ms) | 0.88 ms (min 0.86 ms) | **1.02×** | `0.000031` |
+| **`fluid_sim`** (1024 × 1024 2D dynamic branching) | **2.80 ms** (min 2.79 ms) | 3.43 ms (min 3.40 ms) | **0.81×** | `0.000000` |
+
+CPU vs GPU speedup on **1024 × 1024 `f32` GEMM** (2.15G FLOPs, `clang -O3` 1T baseline: Intel i5-12600KF **3,662.20 ms**, Apple M4 CPU **806.31 ms**):
+- **RTX 3080 `gemm_naive`**: **5.44 ms** (**673×** vs i5-12600KF, **148×** vs M4 CPU; up **2.72×** from pre-structurizer 14.80 ms).
+- **RTX 3080 `gemm_tiled`** (16×16 `Shared`): **4.84 ms** (**757×** vs i5-12600KF, **167×** vs M4 CPU).
 
 ### Toolchain Footprint & Setup Comparison
 
@@ -93,6 +99,9 @@ NJVM_OPT_LEVEL=2 ./e2e/portable-nir/run.sh
 
 # 4. Pure-Rust GPU showcase (4 zero-unsafe kernels -> .nir -> .spv + .metal -> spirv-val -> RTX 3080)
 ./e2e/gpu-showcase/run.sh
+
+# 5. Multi-workload GPU benchmark suite (GEMM naive/tiled, Flash Attention, 2D Fluid vs native SPIR-V/MSL)
+./e2e/gpu-bench/run.sh
 
 # 5. Full 172-crate async HTTP server+client (default panic=unwind, portable libc backend for rustix)
 cd e2e/http-trillium

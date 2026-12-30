@@ -1222,26 +1222,26 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     fn fptoui(&mut self, val: ValueRef, dest_ty: TypeRef) -> ValueRef {
         let sc = to_unsigned_njvm(self.cx.types.borrow().to_njvm_scalar(dest_ty).unwrap_or(NjTy::U64));
         let (e, from) = self.val_to_expr(val);
-        self.new_scalar_val(dest_ty, sc, coerce_njvm_expr(e, from, sc))
+        self.new_scalar_val(dest_ty, sc, Expr::Convert { from, to: sc, val: Box::new(e) })
     }
     fn fptosi(&mut self, val: ValueRef, dest_ty: TypeRef) -> ValueRef {
         let sc = to_signed_njvm(self.cx.types.borrow().to_njvm_scalar(dest_ty).unwrap_or(NjTy::I64));
         let (e, from) = self.val_to_expr(val);
-        self.new_scalar_val(dest_ty, sc, coerce_njvm_expr(e, from, sc))
+        self.new_scalar_val(dest_ty, sc, Expr::Convert { from, to: sc, val: Box::new(e) })
     }
     fn uitofp(&mut self, val: ValueRef, dest_ty: TypeRef) -> ValueRef {
         let to = self.cx.types.borrow().to_njvm_scalar(dest_ty).unwrap_or(NjTy::F64);
         let (e, from) = self.val_to_expr(val);
         let u_from = to_unsigned_njvm(from);
         let e_u = coerce_njvm_expr(e, from, u_from);
-        self.new_scalar_val(dest_ty, to, coerce_njvm_expr(e_u, u_from, to))
+        self.new_scalar_val(dest_ty, to, Expr::Convert { from: u_from, to, val: Box::new(e_u) })
     }
     fn sitofp(&mut self, val: ValueRef, dest_ty: TypeRef) -> ValueRef {
         let to = self.cx.types.borrow().to_njvm_scalar(dest_ty).unwrap_or(NjTy::F64);
         let (e, from) = self.val_to_expr(val);
         let s_from = to_signed_njvm(from);
         let e_s = coerce_njvm_expr(e, from, s_from);
-        self.new_scalar_val(dest_ty, to, coerce_njvm_expr(e_s, s_from, to))
+        self.new_scalar_val(dest_ty, to, Expr::Convert { from: s_from, to, val: Box::new(e_s) })
     }
     fn fptrunc(&mut self, val: ValueRef, dest_ty: TypeRef) -> ValueRef {
         let to = self.cx.types.borrow().to_njvm_scalar(dest_ty).unwrap_or(NjTy::F32);

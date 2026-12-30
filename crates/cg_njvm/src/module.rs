@@ -635,6 +635,68 @@ fn promote_gpu_frame_slots(m: &mut Module) {
             });
         }
 
+        // Pre-scan all frame-slot offsets and types accessed by Store/Load so MemoryCopy
+        // copies exact field offsets (avoiding skipping 4-byte fields packed inside 8-byte spans).
+        let mut known_field_tys: HashMap<i64, NjTy> = HashMap::new();
+        fn collect_load_offsets(e: &Expr, offsets: &HashMap<u32, i64>, known: &mut HashMap<i64, NjTy>) {
+            if let Expr::Load { ty, ptr, offset, .. } = e {
+                if let Some(base_off) = expr_frame_offset(ptr, offsets) {
+                    known.entry(base_off + (*offset as i64)).or_insert_with(|| mem_type_to_nj_ty(*ty));
+                }
+            }
+            let mut cloned = e.clone();
+            cloned.visit_operands_mut(&mut |child| collect_load_offsets(child, offsets, known));
+        }
+        for op in &func.body {
+            if let Op::Store { ty, ptr, offset, .. } = op {
+                if let Some(base_off) = expr_frame_offset(ptr, &offsets) {
+                    known_field_tys.entry(base_off + (*offset as i64)).or_insert_with(|| mem_type_to_nj_ty(*ty));
+                }
+            }
+            njvm_ir::computed_goto::for_each_expr_mut(&mut op.clone(), &mut |e| {
+                collect_load_offsets(e, &offsets, &mut known_field_tys);
+            });
+        }
+        // Propagate known field offsets across MemoryCopy edges (fixed point) for chained copies.
+        for _ in 0..4 {
+            let mut changed = false;
+            for op in &func.body {
+                if let Op::MemoryCopy { dest, src, len } = op {
+                    if let (Some(d_off), Some(s_off), Some(nbytes)) = (
+                        expr_frame_offset(dest, &offsets),
+                        expr_frame_offset(src, &offsets),
+                        expr_const_i64(len),
+                    ) {
+                        if nbytes > 0 && nbytes <= 256 {
+                            let snapshot: Vec<(i64, NjTy)> = known_field_tys.iter().map(|(&k, &v)| (k, v)).collect();
+                            for (k, ty) in snapshot {
+                                if k >= s_off && k < s_off + nbytes {
+                                    let rel = k - s_off;
+                                    if known_field_tys.entry(d_off + rel).or_insert(ty) == &ty {
+                                        // already present or inserted
+                                    }
+                                    if !known_field_tys.contains_key(&(d_off + rel)) {
+                                        known_field_tys.insert(d_off + rel, ty);
+                                        changed = true;
+                                    }
+                                }
+                                if k >= d_off && k < d_off + nbytes {
+                                    let rel = k - d_off;
+                                    if !known_field_tys.contains_key(&(s_off + rel)) {
+                                        known_field_tys.insert(s_off + rel, ty);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
         // First pass: rewrite all Store and Load operations targeting known frame offsets.
         let mut new_body = Vec::with_capacity(func.body.len());
         for (i, mut op) in func.body.drain(..).enumerate() {
@@ -646,6 +708,44 @@ fn promote_gpu_frame_slots(m: &mut Module) {
                 if *idx != frame_loc && offsets.contains_key(idx) {
                     // Derived frame-pointer local; drop its definition (all uses rewritten below).
                     continue;
+                }
+            }
+            if let Op::MemoryCopy { dest, src, len } = &op {
+                if let (Some(d_off), Some(s_off), Some(nbytes)) = (
+                    expr_frame_offset(dest, &offsets),
+                    expr_frame_offset(src, &offsets),
+                    expr_const_i64(len),
+                ) {
+                    if nbytes >= 0 && nbytes <= 256 {
+                        let mut rels: Vec<(i64, NjTy)> = Vec::new();
+                        for (&k, &ty) in &known_field_tys {
+                            if k >= s_off && k < s_off + nbytes {
+                                rels.push((k - s_off, ty));
+                            } else if k >= d_off && k < d_off + nbytes {
+                                rels.push((k - d_off, ty));
+                            }
+                        }
+                        rels.sort_by_key(|&(r, _)| r);
+                        rels.dedup_by_key(|(r, _)| *r);
+                        if rels.is_empty() {
+                            let mut off = 0i64;
+                            while off < nbytes {
+                                let step = if off + 8 <= nbytes { 8 } else if off + 4 <= nbytes { 4 } else { 1 };
+                                let ty = match step { 8 => NjTy::I64, 4 => NjTy::I32, _ => NjTy::U8 };
+                                rels.push((off, ty));
+                                off += step;
+                            }
+                        }
+                        for (rel, ty) in rels {
+                            let (src_idx, src_ty) = alloc_slot(s_off + rel, ty, &mut func.locals, &mut slot_locals);
+                            let (dst_idx, dst_ty) = alloc_slot(d_off + rel, src_ty, &mut func.locals, &mut slot_locals);
+                            new_body.push(Op::LocalSet {
+                                idx: dst_idx,
+                                val: coerce_slot_expr(Expr::LocalGet(src_idx), src_ty, dst_ty),
+                            });
+                        }
+                        continue;
+                    }
                 }
             }
             if let Op::Store { ty, ptr, mut val, offset, align } = op {

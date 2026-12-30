@@ -197,6 +197,54 @@ impl<T: Copy> Buffer<T> {
             None
         }
     }
+
+    /// Construct a loop-hoisted contiguous cursor covering `offset..offset + len`.
+    #[inline(always)]
+    pub fn cursor(self, offset: u32, len: u32) -> Option<Cursor<T>> {
+        let off_us = offset as usize;
+        let len_us = len as usize;
+        if off_us <= self.len && len_us <= self.len - off_us {
+            Some(Cursor {
+                base: self.ptr,
+                off: offset,
+                len,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Construct a loop-hoisted strided cursor covering `len` elements at `offset + i * stride`.
+    #[inline(always)]
+    pub fn strided_cursor(self, offset: u32, len: u32, stride: u32) -> Option<StridedCursor<T>> {
+        let off = offset as usize;
+        let n = len as usize;
+        let s = stride as usize;
+        if n > 0 && off < self.len && (n - 1) * s < self.len - off {
+            Some(StridedCursor {
+                base: self.ptr,
+                off: offset,
+                stride,
+                len,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Construct a loop-hoisted 2D row-major grid view (`width * height <= self.len`).
+    #[inline(always)]
+    pub fn grid_2d(self, width: u32, height: u32) -> Option<Grid2D<T>> {
+        if (width as usize) * (height as usize) <= self.len {
+            Some(Grid2D {
+                base: self.ptr,
+                width,
+                height,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 /// Read-write device memory buffer carrying its element length.
@@ -253,6 +301,240 @@ impl<T: Copy> BufferMut<T> {
             ptr: self.ptr,
             len: self.len,
         }
+    }
+}
+
+
+// ---------------- Loop-Hoisted Checked Views (Zero-Branch Inner Loops) ----------------
+
+/// Compile-time bounded `u32` index guaranteed to satisfy `self.get() < N`.
+///
+/// Enables zero-branch indexing into fixed-size `Shared<T, N>` tiles while keeping
+/// `u32` induction variables and constant trip counts visible to GPU compilers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Bounded<const N: u32>(u32);
+
+impl<const N: u32> Bounded<N> {
+    /// Construct a bounded index if `v < N`.
+    #[inline(always)]
+    pub fn new(v: u32) -> Option<Self> {
+        if v < N {
+            Some(Self(v))
+        } else {
+            None
+        }
+    }
+
+    /// Construct a bounded index, clamping out-of-range values to `0` (non-divergent).
+    #[inline(always)]
+    pub fn clamped(v: u32) -> Self {
+        const { assert!(N > 0, "Bounded<N> requires N > 0") };
+        Self(if v < N { v } else { 0 })
+    }
+
+    #[inline(always)]
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Loop-hoisted contiguous read-only slice view preserving the immutable base pointer
+/// (enabling `__restrict` / `NonWritable` alias analysis) with a `u32` index.
+#[derive(Clone, Copy)]
+pub struct Cursor<T: Copy> {
+    base: *const T,
+    off: u32,
+    len: u32,
+}
+
+impl<T: Copy> Cursor<T> {
+    #[inline(always)]
+    pub fn len(self) -> u32 {
+        self.len
+    }
+
+    /// Read element `k` if `k < self.len` (serves directly as the `while let Some(v)` loop condition).
+    #[inline(always)]
+    pub fn get(self, k: u32) -> Option<T> {
+        if k < self.len {
+            Some(unsafe { self.base.add((self.off + k) as usize).read() })
+        } else {
+            None
+        }
+    }
+
+    /// Pair this contiguous view with a strided view (immutable, zero `&mut self`).
+    #[inline(always)]
+    pub fn zip_strided(self, other: StridedCursor<T>) -> ZipCursor<T> {
+        let len = if self.len < other.len {
+            self.len
+        } else {
+            other.len
+        };
+        ZipCursor {
+            a_base: self.base,
+            a_off: self.off,
+            b_base: other.base,
+            b_off: other.off,
+            b_stride: other.stride,
+            len,
+        }
+    }
+
+    /// Pair this contiguous view with another contiguous view.
+    #[inline(always)]
+    pub fn zip(self, other: Cursor<T>) -> ZipCursor<T> {
+        let len = if self.len < other.len {
+            self.len
+        } else {
+            other.len
+        };
+        ZipCursor {
+            a_base: self.base,
+            a_off: self.off,
+            b_base: other.base,
+            b_off: other.off,
+            b_stride: 1,
+            len,
+        }
+    }
+}
+
+/// Loop-hoisted strided read-only view preserving the immutable base pointer.
+#[derive(Clone, Copy)]
+pub struct StridedCursor<T: Copy> {
+    base: *const T,
+    off: u32,
+    stride: u32,
+    len: u32,
+}
+
+impl<T: Copy> StridedCursor<T> {
+    #[inline(always)]
+    pub fn len(self) -> u32 {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn get(self, k: u32) -> Option<T> {
+        if k < self.len {
+            Some(unsafe { self.base.add((self.off + k * self.stride) as usize).read() })
+        } else {
+            None
+        }
+    }
+}
+
+/// Loop-hoisted paired view over a contiguous sequence `a` and a strided sequence `b`.
+///
+/// Bounds are verified once before the loop; `get(k)` checks only `k < len` (the loop condition)
+/// and keeps both base pointers immutable for `__restrict` / `NonWritable` optimization.
+#[derive(Clone, Copy)]
+pub struct ZipCursor<T: Copy> {
+    a_base: *const T,
+    a_off: u32,
+    b_base: *const T,
+    b_off: u32,
+    b_stride: u32,
+    len: u32,
+}
+
+impl<T: Copy> ZipCursor<T> {
+    #[inline(always)]
+    pub fn len(self) -> u32 {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn get(self, k: u32) -> Option<(T, T)> {
+        if k < self.len {
+            let av = unsafe { self.a_base.add((self.a_off + k) as usize).read() };
+            let bv = unsafe { self.b_base.add((self.b_off + k * self.b_stride) as usize).read() };
+            Some((av, bv))
+        } else {
+            None
+        }
+    }
+}
+
+/// Bounds-checked 2D row-major read-only grid view (`width * height <= buf.len`).
+#[derive(Clone, Copy)]
+pub struct Grid2D<T: Copy> {
+    base: *const T,
+    width: u32,
+    height: u32,
+}
+
+impl<T: Copy> Grid2D<T> {
+    #[inline(always)]
+    pub fn width(self) -> u32 {
+        self.width
+    }
+
+    #[inline(always)]
+    pub fn height(self) -> u32 {
+        self.height
+    }
+
+    /// Checked read of cell `(x, y)`.
+    #[inline(always)]
+    pub fn get(self, x: u32, y: u32) -> Option<T> {
+        if x < self.width && y < self.height {
+            Some(unsafe { self.base.add((y * self.width + x) as usize).read() })
+        } else {
+            None
+        }
+    }
+
+    /// Verify once that `(x, y)` is strictly interior (`1 <= x < width - 1`, `1 <= y < height - 1`),
+    /// returning a branchless 5-point stencil accessor that preserves the immutable base pointer.
+    #[inline(always)]
+    pub fn interior(self, x: u32, y: u32) -> Option<InteriorCell2D<T>> {
+        if x > 0 && x + 1 < self.width && y > 0 && y + 1 < self.height {
+            Some(InteriorCell2D {
+                base: self.base,
+                idx: y * self.width + x,
+                stride: self.width,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Branchless 5-point stencil accessor for a verified interior 2D grid cell.
+#[derive(Clone, Copy)]
+pub struct InteriorCell2D<T: Copy> {
+    base: *const T,
+    idx: u32,
+    stride: u32,
+}
+
+impl<T: Copy> InteriorCell2D<T> {
+    #[inline(always)]
+    pub fn center(self) -> T {
+        unsafe { self.base.add(self.idx as usize).read() }
+    }
+
+    #[inline(always)]
+    pub fn left(self) -> T {
+        unsafe { self.base.add((self.idx - 1) as usize).read() }
+    }
+
+    #[inline(always)]
+    pub fn right(self) -> T {
+        unsafe { self.base.add((self.idx + 1) as usize).read() }
+    }
+
+    #[inline(always)]
+    pub fn up(self) -> T {
+        unsafe { self.base.add((self.idx - self.stride) as usize).read() }
+    }
+
+    #[inline(always)]
+    pub fn down(self) -> T {
+        unsafe { self.base.add((self.idx + self.stride) as usize).read() }
     }
 }
 
@@ -319,6 +601,34 @@ impl<T: Copy, const N: usize> Shared<T, N> {
                 self.as_ptr().add(index).write(value);
             }
         }
+    }
+
+    /// Zero-branch read from shared memory using a compile-time bounded index.
+    #[inline(always)]
+    pub fn load_bounded<const M: u32>(&self, idx: Bounded<M>) -> T {
+        const { assert!((M as usize) <= N, "Bounded<M> exceeds Shared<T, N> capacity") };
+        unsafe { self.as_ptr().add(idx.0 as usize).read() }
+    }
+
+    /// Zero-branch write to shared memory using a compile-time bounded index.
+    #[inline(always)]
+    pub fn store_bounded<const M: u32>(&self, idx: Bounded<M>, value: T) {
+        const { assert!((M as usize) <= N, "Bounded<M> exceeds Shared<T, N> capacity") };
+        unsafe { self.as_ptr().add(idx.0 as usize).write(value) };
+    }
+
+    /// Zero-branch 2D tile read from shared memory (`row * C + col`).
+    #[inline(always)]
+    pub fn load_2d<const R: u32, const C: u32>(&self, row: Bounded<R>, col: Bounded<C>) -> T {
+        const { assert!((R as usize) * (C as usize) <= N, "2D tile exceeds Shared<T, N> capacity") };
+        unsafe { self.as_ptr().add((row.0 * C + col.0) as usize).read() }
+    }
+
+    /// Zero-branch 2D tile write to shared memory (`row * C + col`).
+    #[inline(always)]
+    pub fn store_2d<const R: u32, const C: u32>(&self, row: Bounded<R>, col: Bounded<C>, value: T) {
+        const { assert!((R as usize) * (C as usize) <= N, "2D tile exceeds Shared<T, N> capacity") };
+        unsafe { self.as_ptr().add((row.0 * C + col.0) as usize).write(value) };
     }
 }
 
@@ -411,7 +721,7 @@ macro_rules! gpu_panic_handler {
 /// Prelude importing the everyday GPU programming surface.
 pub mod prelude {
     pub use crate::{
-        AtomicU32, Buffer, BufferMut, Dim3, Shared, gpu, gpu_kernel, gpu_panic_handler, gpu_shared,
+        AtomicU32, Bounded, Buffer, BufferMut, Cursor, Dim3, Grid2D, InteriorCell2D, Shared, StridedCursor, ZipCursor, gpu, gpu_kernel, gpu_panic_handler, gpu_shared,
         sync,
     };
 }

@@ -19,3 +19,4 @@ edition = "2024"
 opt-level = 3
 debug = false
 
+

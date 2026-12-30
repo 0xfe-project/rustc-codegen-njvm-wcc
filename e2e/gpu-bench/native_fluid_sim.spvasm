@@ -1,0 +1,398 @@
+; Hand-written native SPIR-V 1.5 baseline: 2D Dynamic Fluid Simulation (16x16x1)
+               OpCapability Shader
+               OpCapability Int64
+               OpCapability PhysicalStorageBufferAddresses
+               OpMemoryModel PhysicalStorageBuffer64 GLSL450
+               OpEntryPoint GLCompute %main "fluid_sim" %pc %gid
+               OpExecutionMode %main LocalSize 16 16 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %PC Block
+               OpMemberDecorate %PC 0 Offset 0
+               OpMemberDecorate %PC 1 Offset 8
+               OpMemberDecorate %PC 2 Offset 16
+               OpMemberDecorate %PC 3 Offset 24
+               OpMemberDecorate %PC 4 Offset 32
+               OpMemberDecorate %PC 5 Offset 40
+               OpMemberDecorate %PC 6 Offset 48
+               OpMemberDecorate %PC 7 Offset 56
+               OpMemberDecorate %PC 8 Offset 64
+               OpMemberDecorate %PC 9 Offset 72
+               OpMemberDecorate %PC 10 Offset 76
+               OpMemberDecorate %PC 11 Offset 80
+               OpDecorate %ROFloat Block
+               OpMemberDecorate %ROFloat 0 Offset 0
+               OpMemberDecorate %ROFloat 0 NonWritable
+               OpDecorate %ROU32 Block
+               OpMemberDecorate %ROU32 0 Offset 0
+               OpMemberDecorate %ROU32 0 NonWritable
+               OpDecorate %RWFloat Block
+               OpMemberDecorate %RWFloat 0 Offset 0
+
+       %void = OpTypeVoid
+       %bool = OpTypeBool
+        %u32 = OpTypeInt 32 0
+        %u64 = OpTypeInt 64 0
+        %f32 = OpTypeFloat 32
+      %v3u32 = OpTypeVector %u32 3
+     %fn_void = OpTypeFunction %void
+
+         %PC = OpTypeStruct %u64 %u32 %u64 %u32 %u64 %u32 %u64 %u32 %u64 %u32 %u32 %u32
+     %ptr_pc = OpTypePointer PushConstant %PC
+  %ptr_pc_u64 = OpTypePointer PushConstant %u64
+  %ptr_pc_u32 = OpTypePointer PushConstant %u32
+  %ptr_in_v3 = OpTypePointer Input %v3u32
+ %ptr_in_u32 = OpTypePointer Input %u32
+
+    %ROFloat = OpTypeStruct %f32
+      %ROU32 = OpTypeStruct %u32
+    %RWFloat = OpTypeStruct %f32
+ %ptr_rof_blk = OpTypePointer PhysicalStorageBuffer %ROFloat
+ %ptr_rou_blk = OpTypePointer PhysicalStorageBuffer %ROU32
+ %ptr_rwf_blk = OpTypePointer PhysicalStorageBuffer %RWFloat
+ %ptr_psb_f32 = OpTypePointer PhysicalStorageBuffer %f32
+ %ptr_psb_u32 = OpTypePointer PhysicalStorageBuffer %u32
+
+ %ptr_fn_u32 = OpTypePointer Function %u32
+ %ptr_fn_f32 = OpTypePointer Function %f32
+
+      %u32_0 = OpConstant %u32 0
+      %u32_1 = OpConstant %u32 1
+      %u32_2 = OpConstant %u32 2
+      %u32_4 = OpConstant %u32 4
+      %u32_6 = OpConstant %u32 6
+      %u32_8 = OpConstant %u32 8
+     %u32_10 = OpConstant %u32 10
+     %u32_11 = OpConstant %u32 11
+     %u32_16 = OpConstant %u32 16
+      %u64_4 = OpConstant %u64 4
+      %f32_0 = OpConstant %f32 0.0
+      %f32_1 = OpConstant %f32 1.0
+      %f32_4 = OpConstant %f32 4.0
+    %f32_002 = OpConstant %f32 0.02
+    %f32_004 = OpConstant %f32 0.04
+   %f32_0015 = OpConstant %f32 0.015
+    %f32_016 = OpConstant %f32 0.16
+    %f32_020 = OpConstant %f32 0.2
+    %f32_025 = OpConstant %f32 0.25
+    %f32_050 = OpConstant %f32 0.5
+    %f32_064 = OpConstant %f32 0.64
+    %f32_095 = OpConstant %f32 0.95
+    %f32_125 = OpConstant %f32 1.25
+
+         %pc = OpVariable %ptr_pc PushConstant
+        %gid = OpVariable %ptr_in_v3 Input
+
+       %main = OpFunction %void None %fn_void
+      %entry = OpLabel
+      %v_ucur = OpVariable %ptr_fn_f32 Function
+      %v_vcur = OpVariable %ptr_fn_f32 Function
+        %v_s = OpVariable %ptr_fn_u32 Function
+
+    %p_uin = OpAccessChain %ptr_pc_u64 %pc %u32_0
+     %uin_ptr = OpLoad %u64 %p_uin
+    %p_vin = OpAccessChain %ptr_pc_u64 %pc %u32_2
+     %vin_ptr = OpLoad %u64 %p_vin
+    %p_flg = OpAccessChain %ptr_pc_u64 %pc %u32_4
+     %flg_ptr = OpLoad %u64 %p_flg
+    %p_uout = OpAccessChain %ptr_pc_u64 %pc %u32_6
+    %uout_ptr = OpLoad %u64 %p_uout
+    %p_vout = OpAccessChain %ptr_pc_u64 %pc %u32_8
+    %vout_ptr = OpLoad %u64 %p_vout
+      %p_w = OpAccessChain %ptr_pc_u32 %pc %u32_10
+        %w = OpLoad %u32 %p_w
+      %p_h = OpAccessChain %ptr_pc_u32 %pc %u32_11
+        %h = OpLoad %u32 %p_h
+
+      %p_x = OpAccessChain %ptr_in_u32 %gid %u32_0
+        %x = OpLoad %u32 %p_x
+      %p_y = OpAccessChain %ptr_in_u32 %gid %u32_1
+        %y = OpLoad %u32 %p_y
+
+    %x_oob = OpUGreaterThanEqual %bool %x %w
+    %y_oob = OpUGreaterThanEqual %bool %y %h
+      %oob = OpLogicalOr %bool %x_oob %y_oob
+               OpSelectionMerge %in_bounds None
+               OpBranchConditional %oob %ret_oob %in_bounds
+    %ret_oob = OpLabel
+               OpReturn
+  %in_bounds = OpLabel
+       %yw = OpIMul %u32 %y %w
+      %idx = OpIAdd %u32 %yw %x
+    %idx64 = OpUConvert %u64 %idx
+     %boff = OpIMul %u64 %idx64 %u64_4
+
+    %fa_0 = OpIAdd %u64 %flg_ptr %boff
+    %fp_0 = OpConvertUToPtr %ptr_rou_blk %fa_0
+    %fc_0 = OpAccessChain %ptr_psb_u32 %fp_0 %u32_0
+   %cflag = OpLoad %u32 %fc_0 Aligned 4
+
+   %uo_a0 = OpIAdd %u64 %uout_ptr %boff
+   %uo_b0 = OpConvertUToPtr %ptr_rwf_blk %uo_a0
+   %uo_p0 = OpAccessChain %ptr_psb_f32 %uo_b0 %u32_0
+   %vo_a0 = OpIAdd %u64 %vout_ptr %boff
+   %vo_b0 = OpConvertUToPtr %ptr_rwf_blk %vo_a0
+   %vo_p0 = OpAccessChain %ptr_psb_f32 %vo_b0 %u32_0
+
+   %is_obs = OpIEqual %bool %cflag %u32_1
+               OpSelectionMerge %after_obs None
+               OpBranchConditional %is_obs %obs_bb %after_obs
+     %obs_bb = OpLabel
+               OpStore %uo_p0 %f32_0 Aligned 4
+               OpStore %vo_p0 %f32_0 Aligned 4
+               OpReturn
+  %after_obs = OpLabel
+   %is_inf = OpIEqual %bool %cflag %u32_2
+               OpSelectionMerge %after_inf None
+               OpBranchConditional %is_inf %inf_bb %after_inf
+     %inf_bb = OpLabel
+               OpStore %uo_p0 %f32_125 Aligned 4
+               OpStore %vo_p0 %f32_0 Aligned 4
+               OpReturn
+  %after_inf = OpLabel
+     %x_gt0 = OpUGreaterThan %bool %x %u32_0
+      %xp1 = OpIAdd %u32 %x %u32_1
+    %xp1_lt = OpULessThan %bool %xp1 %w
+     %y_gt0 = OpUGreaterThan %bool %y %u32_0
+      %yp1 = OpIAdd %u32 %y %u32_1
+    %yp1_lt = OpULessThan %bool %yp1 %h
+     %in_x = OpLogicalAnd %bool %x_gt0 %xp1_lt
+     %in_y = OpLogicalAnd %bool %y_gt0 %yp1_lt
+   %is_int = OpLogicalAnd %bool %in_x %in_y
+               OpSelectionMerge %bndry_bb None
+               OpBranchConditional %is_int %int_bb %bndry_bb
+
+     %int_bb = OpLabel
+    %idx_l = OpISub %u32 %idx %u32_1
+    %idx_r = OpIAdd %u32 %idx %u32_1
+    %idx_u = OpISub %u32 %idx %w
+    %idx_d = OpIAdd %u32 %idx %w
+   %idx_l64 = OpUConvert %u64 %idx_l
+   %boff_l = OpIMul %u64 %idx_l64 %u64_4
+   %idx_r64 = OpUConvert %u64 %idx_r
+   %idx_u64 = OpUConvert %u64 %idx_u
+   %idx_d64 = OpUConvert %u64 %idx_d
+   %boff_r = OpIMul %u64 %idx_r64 %u64_4
+   %boff_u = OpIMul %u64 %idx_u64 %u64_4
+   %boff_d = OpIMul %u64 %idx_d64 %u64_4
+
+   %u0_a = OpIAdd %u64 %uin_ptr %boff
+   %u0_b = OpConvertUToPtr %ptr_rof_blk %u0_a
+   %u0_p = OpAccessChain %ptr_psb_f32 %u0_b %u32_0
+     %u0 = OpLoad %f32 %u0_p Aligned 4
+   %v0_a = OpIAdd %u64 %vin_ptr %boff
+   %v0_b = OpConvertUToPtr %ptr_rof_blk %v0_a
+   %v0_p = OpAccessChain %ptr_psb_f32 %v0_b %u32_0
+     %v0 = OpLoad %f32 %v0_p Aligned 4
+  %neg_u0 = OpFNegate %f32 %u0
+  %neg_v0 = OpFNegate %f32 %v0
+
+   %fl_a = OpIAdd %u64 %flg_ptr %boff_l
+   %fl_b = OpConvertUToPtr %ptr_rou_blk %fl_a
+   %fl_p = OpAccessChain %ptr_psb_u32 %fl_b %u32_0
+     %fl = OpLoad %u32 %fl_p Aligned 4
+  %fl_obs = OpIEqual %bool %fl %u32_1
+   %fr_a = OpIAdd %u64 %flg_ptr %boff_r
+   %fr_b = OpConvertUToPtr %ptr_rou_blk %fr_a
+   %fr_p = OpAccessChain %ptr_psb_u32 %fr_b %u32_0
+     %fr = OpLoad %u32 %fr_p Aligned 4
+  %fr_obs = OpIEqual %bool %fr %u32_1
+   %fu_a = OpIAdd %u64 %flg_ptr %boff_u
+   %fu_b = OpConvertUToPtr %ptr_rou_blk %fu_a
+   %fu_p = OpAccessChain %ptr_psb_u32 %fu_b %u32_0
+     %fu = OpLoad %u32 %fu_p Aligned 4
+  %fu_obs = OpIEqual %bool %fu %u32_1
+   %fd_a = OpIAdd %u64 %flg_ptr %boff_d
+   %fd_b = OpConvertUToPtr %ptr_rou_blk %fd_a
+   %fd_p = OpAccessChain %ptr_psb_u32 %fd_b %u32_0
+     %fd = OpLoad %u32 %fd_p Aligned 4
+  %fd_obs = OpIEqual %bool %fd %u32_1
+
+   %ul_a = OpIAdd %u64 %uin_ptr %boff_l
+   %ul_b = OpConvertUToPtr %ptr_rof_blk %ul_a
+   %ul_p = OpAccessChain %ptr_psb_f32 %ul_b %u32_0
+  %ul_raw = OpLoad %f32 %ul_p Aligned 4
+     %ul = OpSelect %f32 %fl_obs %neg_u0 %ul_raw
+   %ur_a = OpIAdd %u64 %uin_ptr %boff_r
+   %ur_b = OpConvertUToPtr %ptr_rof_blk %ur_a
+   %ur_p = OpAccessChain %ptr_psb_f32 %ur_b %u32_0
+  %ur_raw = OpLoad %f32 %ur_p Aligned 4
+     %ur = OpSelect %f32 %fr_obs %neg_u0 %ur_raw
+   %uu_a = OpIAdd %u64 %uin_ptr %boff_u
+   %uu_b = OpConvertUToPtr %ptr_rof_blk %uu_a
+   %uu_p = OpAccessChain %ptr_psb_f32 %uu_b %u32_0
+  %uu_raw = OpLoad %f32 %uu_p Aligned 4
+     %uu = OpSelect %f32 %fu_obs %neg_u0 %uu_raw
+   %ud_a = OpIAdd %u64 %uin_ptr %boff_d
+   %ud_b = OpConvertUToPtr %ptr_rof_blk %ud_a
+   %ud_p = OpAccessChain %ptr_psb_f32 %ud_b %u32_0
+  %ud_raw = OpLoad %f32 %ud_p Aligned 4
+     %ud = OpSelect %f32 %fd_obs %neg_u0 %ud_raw
+
+   %vl_a = OpIAdd %u64 %vin_ptr %boff_l
+   %vl_b = OpConvertUToPtr %ptr_rof_blk %vl_a
+   %vl_p = OpAccessChain %ptr_psb_f32 %vl_b %u32_0
+  %vl_raw = OpLoad %f32 %vl_p Aligned 4
+     %vl = OpSelect %f32 %fl_obs %neg_v0 %vl_raw
+   %vr_a = OpIAdd %u64 %vin_ptr %boff_r
+   %vr_b = OpConvertUToPtr %ptr_rof_blk %vr_a
+   %vr_p = OpAccessChain %ptr_psb_f32 %vr_b %u32_0
+  %vr_raw = OpLoad %f32 %vr_p Aligned 4
+     %vr = OpSelect %f32 %fr_obs %neg_v0 %vr_raw
+   %vu_a = OpIAdd %u64 %vin_ptr %boff_u
+   %vu_b = OpConvertUToPtr %ptr_rof_blk %vu_a
+   %vu_p = OpAccessChain %ptr_psb_f32 %vu_b %u32_0
+  %vu_raw = OpLoad %f32 %vu_p Aligned 4
+     %vu = OpSelect %f32 %fu_obs %neg_v0 %vu_raw
+   %vd_a = OpIAdd %u64 %vin_ptr %boff_d
+   %vd_b = OpConvertUToPtr %ptr_rof_blk %vd_a
+   %vd_p = OpAccessChain %ptr_psb_f32 %vd_b %u32_0
+  %vd_raw = OpLoad %f32 %vd_p Aligned 4
+     %vd = OpSelect %f32 %fd_obs %neg_v0 %vd_raw
+
+   %lu_0 = OpFAdd %f32 %ul %ur
+   %lu_1 = OpFAdd %f32 %lu_0 %uu
+   %lu_2 = OpFAdd %f32 %lu_1 %ud
+   %u0_4 = OpFMul %f32 %f32_4 %u0
+  %lap_u = OpFSub %f32 %lu_2 %u0_4
+
+   %lv_0 = OpFAdd %f32 %vl %vr
+   %lv_1 = OpFAdd %f32 %lv_0 %vu
+   %lv_2 = OpFAdd %f32 %lv_1 %vd
+   %v0_4 = OpFMul %f32 %f32_4 %v0
+  %lap_v = OpFSub %f32 %lv_2 %v0_4
+
+   %ur_ul = OpFSub %f32 %ur %ul
+   %vd_vu = OpFSub %f32 %vd %vu
+   %div_s = OpFAdd %f32 %ur_ul %vd_vu
+     %div = OpFMul %f32 %f32_050 %div_s
+
+   %vr_vl = OpFSub %f32 %vr %vl
+   %ud_uu = OpFSub %f32 %ud %uu
+  %curl_s = OpFSub %f32 %vr_vl %ud_uu
+    %curl = OpFMul %f32 %f32_050 %curl_s
+
+     %u02 = OpFMul %f32 %u0 %u0
+     %v02 = OpFMul %f32 %v0 %v0
+  %speed2 = OpFAdd %f32 %u02 %v02
+
+               OpStore %v_ucur %u0
+               OpStore %v_vcur %v0
+
+  %is_turb = OpFOrdGreaterThan %bool %speed2 %f32_016
+               OpSelectionMerge %step_merge None
+               OpBranchConditional %is_turb %turb_bb %lam_bb
+
+    %turb_bb = OpLabel
+   %hi_spd = OpFOrdGreaterThan %bool %speed2 %f32_064
+  %substeps = OpSelect %u32 %hi_spd %u32_16 %u32_8
+  %curl2 = OpFMul %f32 %curl %curl
+  %ed_num = OpFMul %f32 %f32_004 %curl2
+  %ed_den = OpFAdd %f32 %f32_1 %speed2
+  %ed_q = OpFDiv %f32 %ed_num %ed_den
+    %eddy = OpFAdd %f32 %f32_002 %ed_q
+  %ed_lu = OpFMul %f32 %eddy %lap_u
+  %ed_lv = OpFMul %f32 %eddy %lap_v
+  %div_25 = OpFMul %f32 %f32_025 %div
+               OpStore %v_s %u32_0
+               OpBranch %s_head
+     %s_head = OpLabel
+        %s_v = OpLoad %u32 %v_s
+     %s_cond = OpULessThan %bool %s_v %substeps
+               OpLoopMerge %s_exit %s_cont None
+               OpBranchConditional %s_cond %s_body %s_exit
+     %s_body = OpLabel
+       %uc = OpLoad %f32 %v_ucur
+       %vc = OpLoad %f32 %v_vcur
+     %uc_ge = OpFOrdGreaterThanEqual %bool %uc %f32_0
+     %vc_ge = OpFOrdGreaterThanEqual %bool %vc %f32_0
+    %dudx_p = OpFSub %f32 %uc %ul
+    %dudx_n = OpFSub %f32 %ur %uc
+     %du_dx = OpSelect %f32 %uc_ge %dudx_p %dudx_n
+    %dudy_p = OpFSub %f32 %uc %uu
+    %dudy_n = OpFSub %f32 %ud %uc
+     %du_dy = OpSelect %f32 %vc_ge %dudy_p %dudy_n
+    %dvdx_p = OpFSub %f32 %vc %vl
+    %dvdx_n = OpFSub %f32 %vr %vc
+     %dv_dx = OpSelect %f32 %uc_ge %dvdx_p %dvdx_n
+    %dvdy_p = OpFSub %f32 %vc %vu
+    %dvdy_n = OpFSub %f32 %vd %vc
+     %dv_dy = OpSelect %f32 %vc_ge %dvdy_p %dvdy_n
+
+     %au_0 = OpFMul %f32 %uc %du_dx
+     %au_1 = OpFMul %f32 %vc %du_dy
+     %au_s = OpFAdd %f32 %au_0 %au_1
+     %au_n = OpFNegate %f32 %au_s
+     %ru_0 = OpFAdd %f32 %au_n %ed_lu
+     %ru_1 = OpFSub %f32 %ru_0 %div_25
+    %du_st = OpFMul %f32 %f32_0015 %ru_1
+     %uc_n = OpFAdd %f32 %uc %du_st
+               OpStore %v_ucur %uc_n
+
+     %av_0 = OpFMul %f32 %uc %dv_dx
+     %av_1 = OpFMul %f32 %vc %dv_dy
+     %av_s = OpFAdd %f32 %av_0 %av_1
+     %av_n = OpFNegate %f32 %av_s
+     %rv_0 = OpFAdd %f32 %av_n %ed_lv
+     %rv_1 = OpFSub %f32 %rv_0 %div_25
+    %dv_st = OpFMul %f32 %f32_0015 %rv_1
+     %vc_n = OpFAdd %f32 %vc %dv_st
+               OpStore %v_vcur %vc_n
+               OpBranch %s_cont
+     %s_cont = OpLabel
+      %s_nxt = OpIAdd %u32 %s_v %u32_1
+               OpStore %v_s %s_nxt
+               OpBranch %s_head
+     %s_exit = OpLabel
+               OpBranch %step_merge
+
+     %lam_bb = OpLabel
+    %ldu_dx = OpFMul %f32 %f32_050 %ur_ul
+    %ldu_dy = OpFMul %f32 %f32_050 %ud_uu
+    %ldv_dx = OpFMul %f32 %f32_050 %vr_vl
+    %ldv_dy = OpFMul %f32 %f32_050 %vd_vu
+   %lau_0 = OpFMul %f32 %u0 %ldu_dx
+   %lau_1 = OpFMul %f32 %v0 %ldu_dy
+   %lau_s = OpFAdd %f32 %lau_0 %lau_1
+   %lau_n = OpFNegate %f32 %lau_s
+   %lvis_u = OpFMul %f32 %f32_002 %lap_u
+   %ldiv_2 = OpFMul %f32 %f32_020 %div
+   %lru_0 = OpFAdd %f32 %lau_n %lvis_u
+   %lru_1 = OpFSub %f32 %lru_0 %ldiv_2
+   %ldu_st = OpFMul %f32 %f32_004 %lru_1
+    %luc_n = OpFAdd %f32 %u0 %ldu_st
+               OpStore %v_ucur %luc_n
+
+   %lav_0 = OpFMul %f32 %u0 %ldv_dx
+   %lav_1 = OpFMul %f32 %v0 %ldv_dy
+   %lav_s = OpFAdd %f32 %lav_0 %lav_1
+   %lav_n = OpFNegate %f32 %lav_s
+   %lvis_v = OpFMul %f32 %f32_002 %lap_v
+   %lrv_0 = OpFAdd %f32 %lav_n %lvis_v
+   %lrv_1 = OpFSub %f32 %lrv_0 %ldiv_2
+   %ldv_st = OpFMul %f32 %f32_004 %lrv_1
+    %lvc_n = OpFAdd %f32 %v0 %ldv_st
+               OpStore %v_vcur %lvc_n
+               OpBranch %step_merge
+
+ %step_merge = OpLabel
+     %u_fin = OpLoad %f32 %v_ucur
+     %v_fin = OpLoad %f32 %v_vcur
+               OpStore %uo_p0 %u_fin Aligned 4
+               OpStore %vo_p0 %v_fin Aligned 4
+               OpReturn
+
+   %bndry_bb = OpLabel
+   %bu_a = OpIAdd %u64 %uin_ptr %boff
+   %bu_b = OpConvertUToPtr %ptr_rof_blk %bu_a
+   %bu_p = OpAccessChain %ptr_psb_f32 %bu_b %u32_0
+    %bu0 = OpLoad %f32 %bu_p Aligned 4
+   %bu_o = OpFMul %f32 %bu0 %f32_095
+   %bv_a = OpIAdd %u64 %vin_ptr %boff
+   %bv_b = OpConvertUToPtr %ptr_rof_blk %bv_a
+   %bv_p = OpAccessChain %ptr_psb_f32 %bv_b %u32_0
+    %bv0 = OpLoad %f32 %bv_p Aligned 4
+   %bv_o = OpFMul %f32 %bv0 %f32_095
+               OpStore %uo_p0 %bu_o Aligned 4
+               OpStore %vo_p0 %bv_o Aligned 4
+               OpReturn
+               OpFunctionEnd
