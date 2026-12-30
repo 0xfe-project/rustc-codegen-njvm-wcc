@@ -1,15 +1,18 @@
 #![no_std]
 
-//! Pure-Rust GPU/SIMT intrinsics and declarative macros for `rustc_codegen_njvm`.
+//! Idiomatic, zero-`unsafe` pure-Rust GPU/SIMT programming library for `rustc_codegen_njvm`.
 //!
-//! All intrinsics lower directly in `cg_njvm` to architecture-independent `njvm-ir` GPU
-//! primitives (`GpuBuiltin`, `GpuBarrier`, `GpuSharedVar`/`GpuSharedAddr`, `GpuKernel`,
-//! and `Op::Atomic`), which `njvm-gpu-lower` (Shady Restructurizer) and `njvm-spirv`
-//! compile to Vulkan 1.2+ SPIR-V 1.5 (`PhysicalStorageBuffer64`).
+//! User kernels are written in normal safe Rust using `#[gpu_kernel(workgroup = [64, 1, 1])]`,
+//! `#[gpu_shared]`, `Buffer<T>`, `BufferMut<T>`, `Shared<T, N>`, `gpu::*`, and `sync::*`.
+//! The `#[gpu_kernel]` proc-macro expands `Buffer<T>` / `BufferMut<T>` parameters into the
+//! `(ptr, len)` C-ABI expected by `njvm-vk-run` and `njvm-metal-run`, keeping all FFI and
+//! pointer construction isolated inside the generated entry shim.
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32 as CoreAtomicU32, Ordering};
+
+pub use njvm_gpu_macros::{gpu_kernel, gpu_shared};
 
 /// Raw `extern "C"` symbols intercepted by `cg_njvm`.
 pub mod raw {
@@ -47,286 +50,351 @@ pub mod raw {
     }
 }
 
-// ---------------- Thread / Workgroup / Subgroup Coordinates ----------------
-
-#[inline(always)]
-pub fn global_invocation_id_x() -> u32 {
-    unsafe { raw::__njvm_gpu_global_id_x() }
+/// 3D unsigned coordinate / dimension vector (zero-cost when inlined).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dim3 {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
 }
 
-#[inline(always)]
-pub fn global_invocation_id_y() -> u32 {
-    unsafe { raw::__njvm_gpu_global_id_y() }
+/// Thread, workgroup, and subgroup coordinate queries.
+pub mod gpu {
+    use crate::{Dim3, raw};
+
+    #[inline(always)]
+    pub fn global_id() -> Dim3 {
+        Dim3 {
+            x: unsafe { raw::__njvm_gpu_global_id_x() },
+            y: unsafe { raw::__njvm_gpu_global_id_y() },
+            z: unsafe { raw::__njvm_gpu_global_id_z() },
+        }
+    }
+
+    #[inline(always)]
+    pub fn local_id() -> Dim3 {
+        Dim3 {
+            x: unsafe { raw::__njvm_gpu_local_id_x() },
+            y: unsafe { raw::__njvm_gpu_local_id_y() },
+            z: unsafe { raw::__njvm_gpu_local_id_z() },
+        }
+    }
+
+    #[inline(always)]
+    pub fn workgroup_id() -> Dim3 {
+        Dim3 {
+            x: unsafe { raw::__njvm_gpu_workgroup_id_x() },
+            y: unsafe { raw::__njvm_gpu_workgroup_id_y() },
+            z: unsafe { raw::__njvm_gpu_workgroup_id_z() },
+        }
+    }
+
+    #[inline(always)]
+    pub fn workgroup_size() -> Dim3 {
+        Dim3 {
+            x: unsafe { raw::__njvm_gpu_workgroup_size_x() },
+            y: unsafe { raw::__njvm_gpu_workgroup_size_y() },
+            z: unsafe { raw::__njvm_gpu_workgroup_size_z() },
+        }
+    }
+
+    #[inline(always)]
+    pub fn num_workgroups() -> Dim3 {
+        Dim3 {
+            x: unsafe { raw::__njvm_gpu_num_workgroups_x() },
+            y: unsafe { raw::__njvm_gpu_num_workgroups_y() },
+            z: unsafe { raw::__njvm_gpu_num_workgroups_z() },
+        }
+    }
+
+    /// Subgroup (warp / wavefront / SIMD-group) queries.
+    pub mod subgroup {
+        use crate::raw;
+
+        #[inline(always)]
+        pub fn id() -> u32 {
+            unsafe { raw::__njvm_gpu_subgroup_id() }
+        }
+
+        #[inline(always)]
+        pub fn lane_id() -> u32 {
+            unsafe { raw::__njvm_gpu_subgroup_local_id() }
+        }
+
+        #[inline(always)]
+        pub fn size() -> u32 {
+            unsafe { raw::__njvm_gpu_subgroup_size() }
+        }
+    }
 }
 
-#[inline(always)]
-pub fn global_invocation_id_z() -> u32 {
-    unsafe { raw::__njvm_gpu_global_id_z() }
+/// Workgroup, subgroup, and device synchronization barriers.
+pub mod sync {
+    use crate::raw;
+
+    /// Workgroup execution + memory barrier.
+    #[inline(always)]
+    pub fn workgroup() {
+        unsafe { raw::__njvm_gpu_workgroup_barrier() }
+    }
+
+    /// Workgroup memory fence without execution barrier.
+    #[inline(always)]
+    pub fn workgroup_memory() {
+        unsafe { raw::__njvm_gpu_workgroup_memory_barrier() }
+    }
+
+    /// Subgroup execution + memory barrier.
+    #[inline(always)]
+    pub fn subgroup() {
+        unsafe { raw::__njvm_gpu_subgroup_barrier() }
+    }
+
+    /// Device-scope memory barrier.
+    #[inline(always)]
+    pub fn device_memory() {
+        unsafe { raw::__njvm_gpu_device_memory_barrier() }
+    }
 }
 
-#[inline(always)]
-pub fn local_invocation_id_x() -> u32 {
-    unsafe { raw::__njvm_gpu_local_id_x() }
+// ---------------- Bounds-Checked Device Buffers ----------------
+
+/// Read-only device memory buffer carrying its element length.
+///
+/// In `#[gpu_kernel]`, a `Buffer<T>` parameter lowers to `(ptr: *const T, len: u32)`.
+#[derive(Clone, Copy)]
+pub struct Buffer<T: Copy> {
+    ptr: *const T,
+    len: usize,
 }
 
-#[inline(always)]
-pub fn local_invocation_id_y() -> u32 {
-    unsafe { raw::__njvm_gpu_local_id_y() }
+impl<T: Copy> Buffer<T> {
+    /// Construct from a raw device pointer and element count.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for reads of `len` elements of `T`.
+    #[inline(always)]
+    pub unsafe fn from_raw_parts(ptr: *const T, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Bounds-checked element read.
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> Option<T> {
+        if index < self.len {
+            Some(unsafe { self.ptr.add(index).read() })
+        } else {
+            None
+        }
+    }
 }
 
-#[inline(always)]
-pub fn local_invocation_id_z() -> u32 {
-    unsafe { raw::__njvm_gpu_local_id_z() }
+/// Read-write device memory buffer carrying its element length.
+///
+/// In `#[gpu_kernel]`, a `BufferMut<T>` parameter lowers to `(ptr: *mut T, len: u32)`.
+pub struct BufferMut<T: Copy> {
+    ptr: *mut T,
+    len: usize,
 }
 
-#[inline(always)]
-pub fn workgroup_id_x() -> u32 {
-    unsafe { raw::__njvm_gpu_workgroup_id_x() }
-}
+impl<T: Copy> BufferMut<T> {
+    /// Construct from a raw device pointer and element count.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for reads and writes of `len` elements of `T`.
+    #[inline(always)]
+    pub unsafe fn from_raw_parts(ptr: *mut T, len: usize) -> Self {
+        Self { ptr, len }
+    }
 
-#[inline(always)]
-pub fn workgroup_id_y() -> u32 {
-    unsafe { raw::__njvm_gpu_workgroup_id_y() }
-}
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
 
-#[inline(always)]
-pub fn workgroup_id_z() -> u32 {
-    unsafe { raw::__njvm_gpu_workgroup_id_z() }
-}
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 
-#[inline(always)]
-pub fn workgroup_size_x() -> u32 {
-    unsafe { raw::__njvm_gpu_workgroup_size_x() }
-}
+    /// Bounds-checked element read.
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> Option<T> {
+        if index < self.len {
+            Some(unsafe { self.ptr.add(index).read() })
+        } else {
+            None
+        }
+    }
 
-#[inline(always)]
-pub fn workgroup_size_y() -> u32 {
-    unsafe { raw::__njvm_gpu_workgroup_size_y() }
-}
+    /// Bounds-checked element write (out-of-bounds writes are ignored).
+    #[inline(always)]
+    pub fn set(&mut self, index: usize, value: T) {
+        if index < self.len {
+            unsafe {
+                self.ptr.add(index).write(value);
+            }
+        }
+    }
 
-#[inline(always)]
-pub fn workgroup_size_z() -> u32 {
-    unsafe { raw::__njvm_gpu_workgroup_size_z() }
-}
-
-#[inline(always)]
-pub fn num_workgroups_x() -> u32 {
-    unsafe { raw::__njvm_gpu_num_workgroups_x() }
-}
-
-#[inline(always)]
-pub fn num_workgroups_y() -> u32 {
-    unsafe { raw::__njvm_gpu_num_workgroups_y() }
-}
-
-#[inline(always)]
-pub fn num_workgroups_z() -> u32 {
-    unsafe { raw::__njvm_gpu_num_workgroups_z() }
-}
-
-#[inline(always)]
-pub fn subgroup_id() -> u32 {
-    unsafe { raw::__njvm_gpu_subgroup_id() }
-}
-
-#[inline(always)]
-pub fn subgroup_local_id() -> u32 {
-    unsafe { raw::__njvm_gpu_subgroup_local_id() }
-}
-
-#[inline(always)]
-pub fn subgroup_size() -> u32 {
-    unsafe { raw::__njvm_gpu_subgroup_size() }
-}
-
-// ---------------- Synchronization Barriers ----------------
-
-/// Workgroup execution + memory barrier (`OpControlBarrier` Workgroup).
-#[inline(always)]
-pub fn workgroup_barrier() {
-    unsafe { raw::__njvm_gpu_workgroup_barrier() }
-}
-
-/// Alias for `workgroup_barrier`.
-#[inline(always)]
-pub fn sync_workgroup() {
-    workgroup_barrier()
-}
-
-/// Workgroup memory fence without execution barrier.
-#[inline(always)]
-pub fn workgroup_memory_barrier() {
-    unsafe { raw::__njvm_gpu_workgroup_memory_barrier() }
-}
-
-/// Subgroup execution + memory barrier.
-#[inline(always)]
-pub fn subgroup_barrier() {
-    unsafe { raw::__njvm_gpu_subgroup_barrier() }
-}
-
-/// Device-scope memory barrier.
-#[inline(always)]
-pub fn device_memory_barrier() {
-    unsafe { raw::__njvm_gpu_device_memory_barrier() }
-}
-
-/// Optional inline kernel workgroup-size declaration for plain `extern "C" fn` kernels.
-#[inline(always)]
-pub fn declare_workgroup_size(x: u32, y: u32, z: u32) {
-    unsafe { raw::__njvm_gpu_kernel_workgroup_size(x, y, z) }
+    #[inline(always)]
+    pub fn as_buffer(&self) -> Buffer<T> {
+        Buffer {
+            ptr: self.ptr,
+            len: self.len,
+        }
+    }
 }
 
 // ---------------- Workgroup Shared Memory ----------------
 
-/// Workgroup-shared fixed-size array declared via `shared_memory!` or
-/// `#[unsafe(link_section = ".njvm.gpu.shared")]`.
+/// Workgroup-shared fixed-size array declared with `#[gpu_shared]`.
+///
+/// Following GPU SIMT conventions (similar to CubeCL), `load` and `store` are safe and
+/// bounds-checked; cross-thread ordering is established via `sync::workgroup()`.
 #[repr(transparent)]
-pub struct SharedArray<T, const N: usize> {
+pub struct Shared<T, const N: usize> {
     data: UnsafeCell<MaybeUninit<[T; N]>>,
 }
 
-unsafe impl<T, const N: usize> Sync for SharedArray<T, N> {}
+unsafe impl<T, const N: usize> Sync for Shared<T, N> {}
 
-impl<T: Copy, const N: usize> SharedArray<T, N> {
-    pub const fn uninit() -> Self {
+impl<T, const N: usize> Shared<T, N> {
+    pub const fn new() -> Self {
         Self {
             data: UnsafeCell::new(MaybeUninit::uninit()),
         }
     }
 
     #[inline(always)]
-    pub fn as_ptr(&self) -> *mut T {
+    pub const fn len(&self) -> usize {
+        N
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        N == 0
+    }
+
+    #[inline(always)]
+    fn as_ptr(&self) -> *mut T {
         self.data.get() as *mut T
     }
+}
 
+impl<T: Copy, const N: usize> Shared<T, N> {
+    /// Bounds-checked read from workgroup-shared memory.
     #[inline(always)]
-    pub unsafe fn read(&self, index: usize) -> T {
-        unsafe { self.as_ptr().add(index).read() }
-    }
-
-    #[inline(always)]
-    pub unsafe fn write(&self, index: usize, value: T) {
-        unsafe { self.as_ptr().add(index).write(value) }
-    }
-}
-
-// ---------------- Device & Shared Atomics ----------------
-
-#[inline(always)]
-pub unsafe fn atomic_load_u32(ptr: *const u32) -> u32 {
-    unsafe { (*(ptr as *const AtomicU32)).load(Ordering::SeqCst) }
-}
-
-#[inline(always)]
-pub unsafe fn atomic_store_u32(ptr: *mut u32, val: u32) {
-    unsafe { (*(ptr as *const AtomicU32)).store(val, Ordering::SeqCst) }
-}
-
-#[inline(always)]
-pub unsafe fn atomic_add_u32(ptr: *mut u32, val: u32) -> u32 {
-    unsafe { (*(ptr as *const AtomicU32)).fetch_add(val, Ordering::SeqCst) }
-}
-
-#[inline(always)]
-pub unsafe fn atomic_sub_u32(ptr: *mut u32, val: u32) -> u32 {
-    unsafe { (*(ptr as *const AtomicU32)).fetch_sub(val, Ordering::SeqCst) }
-}
-
-#[inline(always)]
-pub unsafe fn atomic_and_u32(ptr: *mut u32, val: u32) -> u32 {
-    unsafe { (*(ptr as *const AtomicU32)).fetch_and(val, Ordering::SeqCst) }
-}
-
-#[inline(always)]
-pub unsafe fn atomic_or_u32(ptr: *mut u32, val: u32) -> u32 {
-    unsafe { (*(ptr as *const AtomicU32)).fetch_or(val, Ordering::SeqCst) }
-}
-
-#[inline(always)]
-pub unsafe fn atomic_xor_u32(ptr: *mut u32, val: u32) -> u32 {
-    unsafe { (*(ptr as *const AtomicU32)).fetch_xor(val, Ordering::SeqCst) }
-}
-
-#[inline(always)]
-pub unsafe fn atomic_xchg_u32(ptr: *mut u32, val: u32) -> u32 {
-    unsafe { (*(ptr as *const AtomicU32)).swap(val, Ordering::SeqCst) }
-}
-
-#[inline(always)]
-pub unsafe fn atomic_cas_u32(ptr: *mut u32, expected: u32, desired: u32) -> u32 {
-    match unsafe {
-        (*(ptr as *const AtomicU32)).compare_exchange(
-            expected,
-            desired,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        )
-    } {
-        Ok(v) | Err(v) => v,
-    }
-}
-
-#[inline(always)]
-pub unsafe fn atomic_add_u64(ptr: *mut u64, val: u64) -> u64 {
-    unsafe { (*(ptr as *const AtomicU64)).fetch_add(val, Ordering::SeqCst) }
-}
-
-// ---------------- Declarative Macros ----------------
-
-/// Declare a GPU compute kernel entry point with compile-time `workgroup_size`.
-///
-/// Example:
-/// ```ignore
-/// njvm_gpu::gpu_kernel! {
-///     workgroup_size = [64, 1, 1],
-///     pub fn saxpy(a: f32, x: *const f32, y: *const f32, out: *mut f32, n: u32) {
-///         let i = njvm_gpu::global_invocation_id_x();
-///         if i < n {
-///             unsafe { *out.add(i as usize) = a * *x.add(i as usize) + *y.add(i as usize); }
-///         }
-///     }
-/// }
-/// ```
-#[macro_export]
-macro_rules! gpu_kernel {
-    (
-        workgroup_size = [$x:literal, $y:literal, $z:literal],
-        $(#[$meta:meta])*
-        $vis:vis fn $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) $body:block
-    ) => {
-        $(#[$meta])*
-        #[unsafe(no_mangle)]
-        #[unsafe(link_section = concat!(".njvm.gpu.kernel.", stringify!($x), "x", stringify!($y), "x", stringify!($z)))]
-        $vis extern "C" fn $name( $($arg : $ty),* ) $body
-    };
-    (
-        workgroup_size = $x:literal,
-        $(#[$meta:meta])*
-        $vis:vis fn $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) $body:block
-    ) => {
-        $crate::gpu_kernel! {
-            workgroup_size = [$x, 1, 1],
-            $(#[$meta])*
-            $vis fn $name( $($arg : $ty),* ) $body
+    pub fn get(&self, index: usize) -> Option<T> {
+        if index < N {
+            Some(unsafe { self.as_ptr().add(index).read() })
+        } else {
+            None
         }
-    };
+    }
+
+    /// Safe SIMT read from workgroup-shared memory (clamps index to 0 if out of bounds).
+    #[inline(always)]
+    pub fn load(&self, index: usize) -> T {
+        const { assert!(N > 0, "Shared<T, N> requires N > 0") };
+        let idx = if index < N { index } else { 0 };
+        unsafe { self.as_ptr().add(idx).read() }
+    }
+
+    /// Safe bounds-checked write to workgroup-shared memory (out-of-bounds writes are ignored).
+    #[inline(always)]
+    pub fn store(&self, index: usize, value: T) {
+        if index < N {
+            unsafe {
+                self.as_ptr().add(index).write(value);
+            }
+        }
+    }
 }
 
-/// Declare a workgroup-shared memory array.
-///
-/// Example:
-/// ```ignore
-/// njvm_gpu::shared_memory! {
-///     static SDATA: [f32; 64];
-/// }
-/// ```
-#[macro_export]
-macro_rules! shared_memory {
-    ($vis:vis static $name:ident : [$ty:ty; $len:expr];) => {
-        #[unsafe(link_section = ".njvm.gpu.shared")]
-        $vis static $name: $crate::SharedArray<$ty, $len> = $crate::SharedArray::uninit();
-    };
+// ---------------- Safe 32-bit GPU Atomics ----------------
+
+/// Safe 32-bit unsigned atomic for device or workgroup-shared memory
+/// (portable across Vulkan SPIR-V 1.5 and macOS Metal MSL 3.x).
+#[repr(transparent)]
+pub struct AtomicU32 {
+    inner: CoreAtomicU32,
+}
+
+impl AtomicU32 {
+    pub const fn new(val: u32) -> Self {
+        Self {
+            inner: CoreAtomicU32::new(val),
+        }
+    }
+
+    #[inline(always)]
+    pub fn load(&self) -> u32 {
+        self.inner.load(Ordering::SeqCst)
+    }
+
+    #[inline(always)]
+    pub fn store(&self, val: u32) {
+        self.inner.store(val, Ordering::SeqCst)
+    }
+
+    #[inline(always)]
+    pub fn fetch_add(&self, val: u32) -> u32 {
+        self.inner.fetch_add(val, Ordering::SeqCst)
+    }
+
+    #[inline(always)]
+    pub fn fetch_sub(&self, val: u32) -> u32 {
+        self.inner.fetch_sub(val, Ordering::SeqCst)
+    }
+
+    #[inline(always)]
+    pub fn fetch_and(&self, val: u32) -> u32 {
+        self.inner.fetch_and(val, Ordering::SeqCst)
+    }
+
+    #[inline(always)]
+    pub fn fetch_or(&self, val: u32) -> u32 {
+        self.inner.fetch_or(val, Ordering::SeqCst)
+    }
+
+    #[inline(always)]
+    pub fn fetch_xor(&self, val: u32) -> u32 {
+        self.inner.fetch_xor(val, Ordering::SeqCst)
+    }
+
+    #[inline(always)]
+    pub fn swap(&self, val: u32) -> u32 {
+        self.inner.swap(val, Ordering::SeqCst)
+    }
+
+    #[inline(always)]
+    pub fn compare_exchange(&self, expected: u32, desired: u32) -> Result<u32, u32> {
+        self.inner
+            .compare_exchange(expected, desired, Ordering::SeqCst, Ordering::SeqCst)
+    }
+}
+
+impl<const N: usize> Shared<AtomicU32, N> {
+    /// Access an atomic element in workgroup-shared memory.
+    #[inline(always)]
+    pub fn atomic(&self, index: usize) -> Option<&AtomicU32> {
+        if index < N {
+            Some(unsafe { &*self.as_ptr().add(index) })
+        } else {
+            None
+        }
+    }
 }
 
 /// Minimal `#[panic_handler]` for `#![no_std]` GPU kernel crates.
@@ -337,5 +405,13 @@ macro_rules! gpu_panic_handler {
         fn __njvm_gpu_panic(_info: &core::panic::PanicInfo) -> ! {
             loop {}
         }
+    };
+}
+
+/// Prelude importing the everyday GPU programming surface.
+pub mod prelude {
+    pub use crate::{
+        AtomicU32, Buffer, BufferMut, Dim3, Shared, gpu, gpu_kernel, gpu_panic_handler, gpu_shared,
+        sync,
     };
 }

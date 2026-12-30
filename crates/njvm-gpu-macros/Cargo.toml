@@ -1,0 +1,10 @@
+[package]
+name = "njvm-gpu-macros"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency procedural macros (#[gpu_kernel], #[gpu_shared]) for njvm-gpu"
+
+[lib]
+proc-macro = true
+
+[dependencies]

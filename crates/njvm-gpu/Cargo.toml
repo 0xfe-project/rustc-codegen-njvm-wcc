@@ -2,6 +2,7 @@
 name = "njvm-gpu"
 version.workspace = true
 edition.workspace = true
-description = "CubeCL-like pure-Rust GPU/SIMT programming primitives for rustc_codegen_njvm"
+description = "Idiomatic pure-Rust GPU/SIMT programming primitives for rustc_codegen_njvm"
 
 [dependencies]
+njvm-gpu-macros = { path = "../njvm-gpu-macros" }

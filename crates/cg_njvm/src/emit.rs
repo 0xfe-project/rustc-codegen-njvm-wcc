@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use cg_common::{NjvmOptLevel, emit_nir_path, emit_spirv_path, gpu_kernel_filter};
+use cg_common::{NjvmOptLevel, emit_metal_path, emit_nir_path, emit_spirv_path, gpu_kernel_filter};
 use codegen_core::{
     ExternSymbolKind, RelocTarget, SectionId, StaticDataInput, SymbolKind, SymbolLinkage,
     TargetSpec,
@@ -43,36 +43,39 @@ pub(crate) fn codegen(
             .unwrap_or_else(|e| panic!("cg_njvm: failed to write {}: {e}", nir_path.display()));
     }
 
-    if let Some(spv_path) = emit_spirv_path() {
-        if has_gpu_kernels {
-            let gpu_nir = njvm_mod.build_gpu_nir_module();
-            njvm_ir::verify_module(&gpu_nir).unwrap_or_else(|e| {
-                panic!("cg_njvm: GPU IR verification failed for {}: {e:?}", module.name)
-            });
-            let gpu_mod = njvm_gpu_lower::lower_module_to_gpu(
-                &gpu_nir,
-                &njvm_gpu_lower::LowerOptions::default(),
+    let spv_out = emit_spirv_path();
+    let metal_out = emit_metal_path();
+    if has_gpu_kernels && (spv_out.is_some() || metal_out.is_some()) {
+        let gpu_nir = njvm_mod.build_gpu_nir_module();
+        njvm_ir::verify_module(&gpu_nir).unwrap_or_else(|e| {
+            panic!(
+                "cg_njvm: GPU IR verification failed for {}: {e:?}",
+                module.name
             )
-            .unwrap_or_else(|e| {
-                panic!("cg_njvm: njvm-gpu-lower failed for {}: {e}", module.name)
-            });
-            njvm_gpu_lower::verify_gpu_module(&gpu_mod).unwrap_or_else(|e| {
-                panic!("cg_njvm: verify_gpu_module failed for {}: {e}", module.name)
-            });
+        });
+        let gpu_mod =
+            njvm_gpu_lower::lower_module_to_gpu(&gpu_nir, &njvm_gpu_lower::LowerOptions::default())
+                .unwrap_or_else(|e| {
+                    panic!("cg_njvm: njvm-gpu-lower failed for {}: {e}", module.name)
+                });
+        njvm_gpu_lower::verify_gpu_module(&gpu_mod).unwrap_or_else(|e| {
+            panic!("cg_njvm: verify_gpu_module failed for {}: {e}", module.name)
+        });
+        let filter = gpu_kernel_filter();
 
-            let filter = gpu_kernel_filter();
+        if let Some(spv_path) = spv_out {
             let treat_as_dir = spv_path.is_dir()
                 || (filter.is_none()
                     && spv_path.extension().and_then(|e| e.to_str()) != Some("spv"));
-
             if treat_as_dir {
                 fs::create_dir_all(&spv_path).unwrap_or_else(|e| {
                     panic!("cg_njvm: failed to create {}: {e}", spv_path.display())
                 });
                 for (idx, k) in gpu_mod.kernels.iter().enumerate() {
-                    let spv_bytes = njvm_spirv::emit_kernel_spirv(&gpu_mod, idx).unwrap_or_else(|e| {
-                        panic!("cg_njvm: njvm-spirv failed for kernel '{}': {e}", k.name)
-                    });
+                    let spv_bytes =
+                        njvm_spirv::emit_kernel_spirv(&gpu_mod, idx).unwrap_or_else(|e| {
+                            panic!("cg_njvm: njvm-spirv failed for kernel '{}': {e}", k.name)
+                        });
                     let out_file = spv_path.join(format!("{}.spv", k.name));
                     fs::write(&out_file, &spv_bytes).unwrap_or_else(|e| {
                         panic!("cg_njvm: failed to write {}: {e}", out_file.display())
@@ -100,11 +103,53 @@ pub(crate) fn codegen(
                 });
             }
         }
+
+        if let Some(metal_path) = metal_out {
+            let treat_as_dir = metal_path.is_dir()
+                || (filter.is_none()
+                    && metal_path.extension().and_then(|e| e.to_str()) != Some("metal"));
+            if treat_as_dir {
+                fs::create_dir_all(&metal_path).unwrap_or_else(|e| {
+                    panic!("cg_njvm: failed to create {}: {e}", metal_path.display())
+                });
+                for (idx, k) in gpu_mod.kernels.iter().enumerate() {
+                    let msl = njvm_metal::emit_kernel_msl(&gpu_mod, idx).unwrap_or_else(|e| {
+                        panic!("cg_njvm: njvm-metal failed for kernel '{}': {e}", k.name)
+                    });
+                    let out_file = metal_path.join(format!("{}.metal", k.name));
+                    fs::write(&out_file, msl.as_bytes()).unwrap_or_else(|e| {
+                        panic!("cg_njvm: failed to write {}: {e}", out_file.display())
+                    });
+                }
+            } else {
+                let idx = match filter.as_deref() {
+                    Some(name) => gpu_mod
+                        .kernels
+                        .iter()
+                        .position(|k| k.name == name)
+                        .unwrap_or_else(|| {
+                            panic!("cg_njvm: GPU kernel '{name}' not found in {}", module.name)
+                        }),
+                    None => 0,
+                };
+                let msl = njvm_metal::emit_kernel_msl(&gpu_mod, idx).unwrap_or_else(|e| {
+                    panic!("cg_njvm: njvm-metal failed for {}: {e}", module.name)
+                });
+                if let Some(parent) = metal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::write(&metal_path, msl.as_bytes()).unwrap_or_else(|e| {
+                    panic!("cg_njvm: failed to write {}: {e}", metal_path.display())
+                });
+            }
+        }
     }
 
     if has_gpu_kernels {
         let obj_bytes = emit_empty_elf64_object();
-        let obj_path: PathBuf = cgcx.output_filenames.temp_path_ext_for_cgu("o", &module.name);
+        let obj_path: PathBuf = cgcx
+            .output_filenames
+            .temp_path_ext_for_cgu("o", &module.name);
         fs::write(&obj_path, &obj_bytes)
             .unwrap_or_else(|e| panic!("cg_njvm: failed to write {}: {e}", obj_path.display()));
         return CompiledModule {
@@ -148,11 +193,26 @@ pub(crate) fn codegen(
             Some(obj.bind_name.clone())
         };
         let sec = if obj.is_bss {
-            StaticDataInput::bss(format!(".bss.{}", obj.bind_name), align, obj.bytes.len().max(1) as u64, bind_opt)
+            StaticDataInput::bss(
+                format!(".bss.{}", obj.bind_name),
+                align,
+                obj.bytes.len().max(1) as u64,
+                bind_opt,
+            )
         } else if obj.is_readonly {
-            StaticDataInput::rodata(format!(".rodata.{}", obj.bind_name), align, obj.bytes.clone(), bind_opt)
+            StaticDataInput::rodata(
+                format!(".rodata.{}", obj.bind_name),
+                align,
+                obj.bytes.clone(),
+                bind_opt,
+            )
         } else {
-            StaticDataInput::data(format!(".data.{}", obj.bind_name), align, obj.bytes.clone(), bind_opt)
+            StaticDataInput::data(
+                format!(".data.{}", obj.bind_name),
+                align,
+                obj.bytes.clone(),
+                bind_opt,
+            )
         };
         obj_sec_indices.push(i);
         sections.push(sec);
@@ -160,14 +220,28 @@ pub(crate) fn codegen(
 
     let tdata_pos = if !tls_data.is_empty() {
         let p = sections.len();
-        sections.push(StaticDataInput::tls_data(".tdata".to_string(), 16, tls_data, None));
+        sections.push(StaticDataInput::tls_data(
+            ".tdata".to_string(),
+            16,
+            tls_data,
+            None,
+        ));
         Some(p)
-    } else { None };
+    } else {
+        None
+    };
     let tbss_pos = if tls_bss_size > 0 {
         let p = sections.len();
-        sections.push(StaticDataInput::tls_bss(".tbss".to_string(), 16, tls_bss_size, None));
+        sections.push(StaticDataInput::tls_bss(
+            ".tbss".to_string(),
+            16,
+            tls_bss_size,
+            None,
+        ));
         Some(p)
-    } else { None };
+    } else {
+        None
+    };
 
     let mut aot_mod = njvm_mod.ir.clone();
     aot_mod.target_layout = njvm_ir::TargetLayout::linux_x86_64();
@@ -181,7 +255,12 @@ pub(crate) fn codegen(
     let target = TargetSpec::linux_x86_64_native();
     let opt = to_njvm_opt(NjvmOptLevel::from_env());
     let mut artifact = njvm::compile_artifact_with_options(target, &aot_mod, opt, sections, true)
-        .unwrap_or_else(|e| panic!("cg_njvm: compile_artifact failed for {}: {e:?}", module.name));
+        .unwrap_or_else(|e| {
+            panic!(
+                "cg_njvm: compile_artifact failed for {}: {e:?}",
+                module.name
+            )
+        });
 
     let attached_start = artifact.object.sections.len() - num_attached;
     let mut obj_to_sec: HashMap<usize, SectionId> = HashMap::new();
@@ -197,8 +276,12 @@ pub(crate) fn codegen(
     let tbss_sec = tbss_pos.map(|p| artifact.object.sections[attached_start + p].id);
 
     for (obj_idx, obj) in njvm_mod.static_objects.iter().enumerate() {
-        if obj.relocs.is_empty() || obj.is_tls { continue; }
-        let Some(&owner_sec) = obj_to_sec.get(&obj_idx) else { continue; };
+        if obj.relocs.is_empty() || obj.is_tls {
+            continue;
+        }
+        let Some(&owner_sec) = obj_to_sec.get(&obj_idx) else {
+            continue;
+        };
         for r in &obj.relocs {
             let target = match &r.target {
                 StaticRelocTarget::LocalFunc(fname) => {
@@ -206,13 +289,17 @@ pub(crate) fn codegen(
                         let sym_id = artifact.metadata.functions[fidx as usize].symbol;
                         RelocTarget::LocalSymbol(sym_id)
                     } else {
-                        let ext_id = artifact.intern_extern_symbol(fname, ExternSymbolKind::Function);
+                        let ext_id =
+                            artifact.intern_extern_symbol(fname, ExternSymbolKind::Function);
                         RelocTarget::ExternSymbol(ext_id)
                     }
                 }
                 StaticRelocTarget::Symbol(sname) => {
                     if let Some(&tsec) = sym_to_sec.get(sname) {
-                        RelocTarget::SectionOffset { section: tsec, offset: 0 }
+                        RelocTarget::SectionOffset {
+                            section: tsec,
+                            offset: 0,
+                        }
                     } else if let Some(&fidx) = njvm_mod.local_funcs.get(sname) {
                         let sym_id = artifact.metadata.functions[fidx as usize].symbol;
                         RelocTarget::LocalSymbol(sym_id)
@@ -227,16 +314,34 @@ pub(crate) fn codegen(
     }
 
     for (obj_idx, obj) in njvm_mod.static_objects.iter().enumerate() {
-        if obj.is_local || obj.is_tls { continue; }
-        let Some(&sid) = obj_to_sec.get(&obj_idx) else { continue; };
-        let linkage = if obj.is_weak { SymbolLinkage::Weak } else { SymbolLinkage::Global };
+        if obj.is_local || obj.is_tls {
+            continue;
+        }
+        let Some(&sid) = obj_to_sec.get(&obj_idx) else {
+            continue;
+        };
+        let linkage = if obj.is_weak {
+            SymbolLinkage::Weak
+        } else {
+            SymbolLinkage::Global
+        };
         artifact.define_data_symbol(&obj.name, sid, 0, obj.bytes.len() as u64, linkage);
     }
     for (obj_idx, is_bss, off) in tls_obj_offsets {
         let obj = &njvm_mod.static_objects[obj_idx];
-        if obj.is_local { continue; }
-        let sid = if is_bss { tbss_sec.expect("tbss") } else { tdata_sec.expect("tdata") };
-        let linkage = if obj.is_weak { SymbolLinkage::Weak } else { SymbolLinkage::Global };
+        if obj.is_local {
+            continue;
+        }
+        let sid = if is_bss {
+            tbss_sec.expect("tbss")
+        } else {
+            tdata_sec.expect("tdata")
+        };
+        let linkage = if obj.is_weak {
+            SymbolLinkage::Weak
+        } else {
+            SymbolLinkage::Global
+        };
         artifact.define_tls_symbol(&obj.name, sid, off, obj.bytes.len() as u64, linkage);
     }
 
@@ -251,7 +356,9 @@ pub(crate) fn codegen(
 
     let obj_bytes = aot_core::emit_artifact_object(&artifact)
         .unwrap_or_else(|e| panic!("cg_njvm: emit_artifact_object failed: {e:?}"));
-    let obj_path: PathBuf = cgcx.output_filenames.temp_path_ext_for_cgu("o", &module.name);
+    let obj_path: PathBuf = cgcx
+        .output_filenames
+        .temp_path_ext_for_cgu("o", &module.name);
     fs::write(&obj_path, &obj_bytes)
         .unwrap_or_else(|e| panic!("cg_njvm: failed to write {}: {e}", obj_path.display()));
 
@@ -275,10 +382,7 @@ fn emit_empty_elf64_object() -> Vec<u8> {
     let shstr_len: u64 = shstrtab.len() as u64;
     let shoff: u64 = (shstr_off + shstr_len + 7) & !7;
     let mut out = Vec::with_capacity((shoff as usize) + 3 * 64);
-    out.extend_from_slice(&[
-        0x7f, b'E', b'L', b'F', 2, 1, 1, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ]);
+    out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     out.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
     out.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
     out.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT

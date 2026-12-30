@@ -1,8 +1,8 @@
 #![no_std]
 
-njvm_gpu::gpu_panic_handler!();
+use njvm_gpu::prelude::*;
 
-use njvm_gpu::global_invocation_id_x;
+gpu_panic_handler!();
 
 trait GpuSaxpy: Copy {
     fn saxpy(self, a: Self, y: Self) -> Self;
@@ -16,21 +16,14 @@ impl GpuSaxpy for f32 {
 }
 
 #[inline(never)]
-fn compute_elem<T: GpuSaxpy>(a: T, x: *const T, y: *const T, out: *mut T, i: usize) {
-    unsafe {
-        let xv = *x.add(i);
-        let yv = *y.add(i);
-        *out.add(i) = xv.saxpy(a, yv);
+fn compute_elem<T: GpuSaxpy>(a: T, x: Buffer<T>, y: Buffer<T>, mut out: BufferMut<T>, i: usize) {
+    if let (Some(xv), Some(yv)) = (x.get(i), y.get(i)) {
+        out.set(i, xv.saxpy(a, yv));
     }
 }
 
-njvm_gpu::gpu_kernel! {
-    workgroup_size = [64, 1, 1],
-    pub fn saxpy_f32(a: f32, x: *const f32, y: *const f32, out: *mut f32, n: u32) {
-        let gid = global_invocation_id_x();
-        if gid >= n {
-            return;
-        }
-        compute_elem(a, x, y, out, gid as usize);
-    }
+#[gpu_kernel(workgroup = [64, 1, 1])]
+pub fn saxpy_f32(a: f32, x: Buffer<f32>, y: Buffer<f32>, mut out: BufferMut<f32>) {
+    let gid = gpu::global_id().x as usize;
+    compute_elem(a, x, y, out, gid);
 }

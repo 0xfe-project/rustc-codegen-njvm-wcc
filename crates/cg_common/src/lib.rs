@@ -45,6 +45,14 @@ pub fn emit_spirv_path() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Optional output path (single `.metal` file or directory for multi-kernel output)
+/// to run `.nir -> njvm-gpu-lower -> njvm-metal -> .metal`.
+pub fn emit_metal_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("CG_NJVM_EMIT_METAL")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// Optional kernel name filter when emitting a single `.spv` via `CG_NJVM_EMIT_SPIRV`.
 pub fn gpu_kernel_filter() -> Option<String> {
     std::env::var("CG_NJVM_GPU_KERNEL")
@@ -66,8 +74,8 @@ pub fn emit_portable_nir() -> bool {
 #[allow(rustc::potential_query_instability)]
 pub fn default_target_config(sess: &EarlySession) -> TargetConfig {
     const SIMD_FEATURES: &[&str] = &[
-        "neon", "sve", "sve2", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "avx",
-        "avx2", "avx512f", "simd128",
+        "neon", "sve", "sve2", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "avx", "avx2",
+        "avx512f", "simd128",
     ];
     let mut base_features = rustc_data_structures::fx::FxHashSet::default();
     let features_map = sess.target.rust_target_features_map();

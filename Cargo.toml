@@ -4,6 +4,7 @@ members = [
     "crates/cg_wcc",
     "crates/cg_njvm",
     "crates/njvm-gpu",
+    "crates/njvm-gpu-macros",
 ]
 exclude = [
     "e2e/http-trillium",

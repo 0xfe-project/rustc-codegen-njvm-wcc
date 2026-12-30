@@ -672,6 +672,31 @@ fn promote_gpu_frame_slots(m: &mut Module) {
             });
             new_body.push(op);
         }
+        // Guard against escaping frame pointers (e.g. taking &mut of a local stack slot and
+        // passing it to a non-inlined GPU callee), which would otherwise read a zeroed local.
+        let mut escaped_frame_local = None;
+        fn check_escaped(e: &mut Expr, offsets: &HashMap<u32, i64>, out: &mut Option<u32>) {
+            if out.is_some() {
+                return;
+            }
+            if let Expr::LocalGet(idx) | Expr::LocalTee { idx, .. } = e {
+                if offsets.contains_key(idx) {
+                    *out = Some(*idx);
+                    return;
+                }
+            }
+            e.visit_operands_mut(&mut |child| check_escaped(child, offsets, out));
+        }
+        for op in &new_body {
+            njvm_ir::computed_goto::for_each_expr_mut(&mut op.clone(), &mut |e| {
+                check_escaped(e, &offsets, &mut escaped_frame_local);
+            });
+            if let Some(bad_idx) = escaped_frame_local {
+                panic!(
+                    "cg_njvm: escaping stack/frame pointer (local {bad_idx}) in GPU function; pass values/Buffer/BufferMut by value or inline the callee"
+                );
+            }
+        }
         func.body = new_body;
     }
 }

@@ -12,14 +12,16 @@ if [ ! -x "$SPIRV_VAL" ]; then
   exit 1
 fi
 
-echo "[1/3] Building njvm-gpu rlib..."
-rustc +nightly --edition=2024 --crate-name njvm_gpu --crate-type=lib -O   "$ROOT/crates/njvm-gpu/src/lib.rs" -o "$WORK/libnjvm_gpu.rlib"
+echo "[1/3] Building njvm-gpu-macros + njvm-gpu..."
+rustc +nightly --edition=2024 --crate-name njvm_gpu_macros --crate-type=proc-macro --extern proc_macro -O   "$ROOT/crates/njvm-gpu-macros/src/lib.rs" -o "$WORK/libnjvm_gpu_macros.so"
+rustc +nightly --edition=2024 --crate-name njvm_gpu --crate-type=lib -O   --extern njvm_gpu_macros="$WORK/libnjvm_gpu_macros.so"   "$ROOT/crates/njvm-gpu/src/lib.rs" -o "$WORK/libnjvm_gpu.rlib"
 
-echo "[2/3] Compiling 4 pure-Rust GPU kernels -> .nir -> .spv and validating with spirv-val..."
+echo "[2/3] Compiling 4 zero-unsafe Rust GPU kernels -> .nir -> .spv + .metal and validating with spirv-val..."
 for K in saxpy reduce_sum fib fnptr_dispatch; do
-  CG_NJVM_EMIT_NIR="$WORK/$K.nir"   CG_NJVM_EMIT_SPIRV="$WORK/$K.spv"   rustc +nightly --edition=2024 -Z codegen-backend="$CG_NJVM"     --crate-type=cdylib --emit=obj -C panic=abort -C debug-assertions=off -C codegen-units=1 -O     --extern njvm_gpu="$WORK/libnjvm_gpu.rlib"     "$DIR/$K.rs" -o "$WORK/$K.o"
+  CG_NJVM_EMIT_NIR="$WORK/$K.nir"   CG_NJVM_EMIT_SPIRV="$WORK/$K.spv"   CG_NJVM_EMIT_METAL="$WORK/$K.metal"   rustc +nightly --edition=2024 -Z codegen-backend="$CG_NJVM"     --crate-type=cdylib --emit=obj -C panic=abort -C debug-assertions=off -C codegen-units=1 -O     --extern njvm_gpu="$WORK/libnjvm_gpu.rlib" -L dependency="$WORK"     "$DIR/$K.rs" -o "$WORK/$K.o"
   "$SPIRV_VAL" --target-env vulkan1.2 "$WORK/$K.spv"
-  echo "  [spirv-val] $K.spv ($(wc -c < "$WORK/$K.spv") bytes): PASS"
+  test -s "$WORK/$K.metal"
+  echo "  [spirv-val] $K.spv ($(wc -c < "$WORK/$K.spv") B) + $K.metal ($(wc -c < "$WORK/$K.metal") B): PASS"
 done
 
 # Locate or build njvm-vk-run.exe for RTX 3080 execution on WSL2
@@ -27,7 +29,7 @@ VK_RUN="${NJVM_VK_RUN:-}"
 if [ -z "$VK_RUN" ] && command -v wslpath >/dev/null 2>&1; then
   VK_SRC="${NJVM_VK_RUN_SRC:-}"
   if [ -z "$VK_SRC" ]; then
-    for cand in       /home/lemonhx/NJVM-gpu-66/tools/njvm-vk-run/njvm-vk-run.c       /home/lemonhx/NJVM/tools/njvm-vk-run/njvm-vk-run.c; do
+    for cand in       "$ROOT/../NJVM/tools/njvm-vk-run/njvm-vk-run.c"       "$ROOT/../NJVM-gpu-67/tools/njvm-vk-run/njvm-vk-run.c"       "$ROOT/../NJVM-gpu-66/tools/njvm-vk-run/njvm-vk-run.c"; do
       if [ -f "$cand" ]; then VK_SRC="$cand"; break; fi
     done
   fi
@@ -67,7 +69,10 @@ r = subprocess.run([
     "--buf", f"x:{n*4}:in={wpath(x_path)}",
     "--buf", f"y:{n*4}:in={wpath(y_path)}",
     "--buf", f"out:{n*4}:out={wpath(out_path)}",
-    "--arg", f"f32:{a}", "--arg", "ptr:x", "--arg", "ptr:y", "--arg", "ptr:out", "--arg", f"u32:{n}"
+    "--arg", f"f32:{a}",
+    "--arg", "ptr:x", "--arg", f"u32:{n}",
+    "--arg", "ptr:y", "--arg", f"u32:{n}",
+    "--arg", "ptr:out", "--arg", f"u32:{n}",
 ], capture_output=True, text=True)
 assert r.returncode == 0, f"saxpy failed: {r.stdout} {r.stderr}"
 got = struct.unpack(f"<{n}f", open(out_path, "rb").read())
@@ -83,7 +88,8 @@ r = subprocess.run([
     vk, wpath(os.path.join(work, "reduce_sum.spv")), "--entry", "reduce_sum", "--grid", "4", "1", "1",
     "--buf", f"inp:{n*4}:in={wpath(inp_path)}",
     "--buf", f"out:{4*4}:out={wpath(red_out)}",
-    "--arg", "ptr:inp", "--arg", "ptr:out", "--arg", f"u32:{n}"
+    "--arg", "ptr:inp", "--arg", f"u32:{n}",
+    "--arg", "ptr:out", "--arg", "u32:4",
 ], capture_output=True, text=True)
 assert r.returncode == 0, f"reduce_sum failed: {r.stdout} {r.stderr}"
 got = list(struct.unpack("<4i", open(red_out, "rb").read()))
@@ -97,7 +103,7 @@ fib_out = os.path.join(work, "fib_out.bin")
 r = subprocess.run([
     vk, wpath(os.path.join(work, "fib.spv")), "--entry", "fib_kernel", "--grid", "1", "1", "1",
     "--buf", f"out:{fib_n*4}:out={wpath(fib_out)}",
-    "--arg", "ptr:out", "--arg", f"u32:{fib_n}"
+    "--arg", "ptr:out", "--arg", f"u32:{fib_n}",
 ], capture_output=True, text=True)
 assert r.returncode == 0, f"fib failed: {r.stdout} {r.stderr}"
 got = list(struct.unpack(f"<{fib_n}i", open(fib_out, "rb").read()))
@@ -115,7 +121,8 @@ r = subprocess.run([
     vk, wpath(os.path.join(work, "fnptr_dispatch.spv")), "--entry", "fnptr_dispatch", "--grid", "1", "1", "1",
     "--buf", f"inp:{fn_n*4}:in={wpath(fn_in)}",
     "--buf", f"out:{fn_n*4}:out={wpath(fn_out)}",
-    "--arg", "ptr:inp", "--arg", "ptr:out", "--arg", f"u32:{fn_n}"
+    "--arg", "ptr:inp", "--arg", f"u32:{fn_n}",
+    "--arg", "ptr:out", "--arg", f"u32:{fn_n}",
 ], capture_output=True, text=True)
 assert r.returncode == 0, f"fnptr_dispatch failed: {r.stdout} {r.stderr}"
 got = list(struct.unpack(f"<{fn_n}i", open(fn_out, "rb").read()))
