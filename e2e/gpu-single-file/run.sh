@@ -7,11 +7,11 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 echo "[1/3] Building njvm-gpu-macros + njvm-gpu (std)..."
-rustc +nightly --edition=2024 --crate-name njvm_gpu_macros --crate-type=proc-macro --extern proc_macro -O   "$ROOT/crates/njvm-gpu-macros/src/lib.rs" -o "$WORK/libnjvm_gpu_macros.so"
-rustc +nightly --edition=2024 --crate-name njvm_gpu --crate-type=lib --cfg 'feature="std"' -O   --extern njvm_gpu_macros="$WORK/libnjvm_gpu_macros.so"   "$ROOT/crates/njvm-gpu/src/lib.rs" -o "$WORK/libnjvm_gpu.rlib"
+rustc --edition=2024 --crate-name njvm_gpu_macros --crate-type=proc-macro --extern proc_macro -O   "$ROOT/crates/njvm-gpu-macros/src/lib.rs" -o "$WORK/libnjvm_gpu_macros.so"
+rustc --edition=2024 --crate-name njvm_gpu --crate-type=lib --cfg 'feature="std"' -O   --extern njvm_gpu_macros="$WORK/libnjvm_gpu_macros.so"   "$ROOT/crates/njvm-gpu/src/lib.rs" -o "$WORK/libnjvm_gpu.rlib"
 
 echo "[2/3] Compiling & running single-file CPU+GPU E2E test..."
-rustc +nightly --edition=2024 -Z codegen-backend="$CG_NJVM"   --crate-type=bin -C panic=abort -C codegen-units=1 -O   --extern njvm_gpu="$WORK/libnjvm_gpu.rlib" -L dependency="$WORK"   "$ROOT/e2e/gpu-single-file/main.rs" -o "$WORK/gpu_single_file"
+rustc --edition=2024 -Z codegen-backend="$CG_NJVM"   --crate-type=bin -C panic=abort -C codegen-units=1 -O   --extern njvm_gpu="$WORK/libnjvm_gpu.rlib" -L dependency="$WORK"   "$ROOT/e2e/gpu-single-file/main.rs" -o "$WORK/gpu_single_file"
 
 "$WORK/gpu_single_file"
 
@@ -23,9 +23,9 @@ fn main() {
 }
 EOF
 
-rustc +nightly --edition=2024 -Z codegen-backend="$CG_NJVM"   --crate-type=bin -C panic=abort -C codegen-units=1 -O   "$WORK/cpu_only.rs" -o "$WORK/cpu_default"
+rustc --edition=2024 -Z codegen-backend="$CG_NJVM"   --crate-type=bin -C panic=abort -C codegen-units=1 -O   "$WORK/cpu_only.rs" -o "$WORK/cpu_default"
 
-CG_NJVM_NO_GPU_RT=1 rustc +nightly --edition=2024 -Z codegen-backend="$CG_NJVM"   --crate-type=bin -C panic=abort -C codegen-units=1 -O   "$WORK/cpu_only.rs" -o "$WORK/cpu_no_gpu"
+CG_NJVM_NO_GPU_RT=1 rustc --edition=2024 -Z codegen-backend="$CG_NJVM"   --crate-type=bin -C panic=abort -C codegen-units=1 -O   "$WORK/cpu_only.rs" -o "$WORK/cpu_no_gpu"
 
 SIZE_DEFAULT=$(stat -c%s "$WORK/cpu_default")
 SIZE_NO_GPU=$(stat -c%s "$WORK/cpu_no_gpu")
