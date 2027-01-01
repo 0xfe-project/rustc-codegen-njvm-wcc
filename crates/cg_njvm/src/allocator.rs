@@ -54,6 +54,7 @@ pub(crate) fn codegen(
         "abort",
         CallCSig { params: vec![], ret: AbiType::Void, fixed_args: None },
     );
+    module.set_extern_func_noreturn(abort_fn);
 
     // Helper: emit aligned alloc into an exported/internal NJVM function
     let emit_alloc_body = |module: &mut NjvmModule, zeroed: bool| -> Function {

@@ -57,6 +57,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
             "abort",
             CallCSig { params: vec![], ret: AbiType::Void, fixed_args: None },
         );
+        self.cx.module.borrow_mut().set_extern_func_noreturn(fidx);
         self.emit(Op::CallC { func_idx: fidx, sig_override: None, args: vec![], sret_dst: None, ret_local: None });
         self.terminate(Op::Unreachable);
     }

@@ -61,6 +61,7 @@ pub(crate) fn emit_unwind_runtime(module: &mut NjvmModule) {
             fixed_args: None,
         },
     );
+    module.set_extern_func_noreturn(abort_fn);
 
     let build_fn = |returns_i32: bool| -> Function {
         // params: 0 = exc: Ptr

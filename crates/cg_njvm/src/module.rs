@@ -142,9 +142,16 @@ impl NjvmModule {
         self.ir.extern_funcs.push(ExternFunc {
             name: name.to_string(),
             sig: sig_idx,
+            noreturn: false,
         });
         self.extern_func_map.insert(name.to_string(), idx);
         idx
+    }
+
+    pub fn set_extern_func_noreturn(&mut self, idx: u32) {
+        if let Some(f) = self.ir.extern_funcs.get_mut(idx as usize) {
+            f.noreturn = true;
+        }
     }
 
     pub fn intern_extern_global(&mut self, name: &str, is_tls: bool, size: u32) -> u32 {

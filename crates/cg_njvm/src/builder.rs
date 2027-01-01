@@ -235,6 +235,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         m.intern_extern_func(&name, call_sig)
                     }
                 };
+                if fn_abi.ret.layout.is_uninhabited() {
+                    self.cx.module.borrow_mut().set_extern_func_noreturn(ext_idx);
+                }
                 self.terminate(Op::ReturnCallC {
                     func_idx: ext_idx,
                     args: call_args,
@@ -1692,6 +1695,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
             "_Unwind_Resume",
             CallCSig { params: vec![AbiType::Ptr], ret: AbiType::Void, fixed_args: None },
         );
+        self.cx.module.borrow_mut().set_extern_func_noreturn(fidx);
         self.emit(Op::CallC {
             func_idx: fidx,
             sig_override: None,
@@ -1898,6 +1902,9 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
                 } else {
                     // External C / Rust crate function -> CallC
                     let ext_idx = self.cx.module.borrow_mut().intern_extern_func(&name, call_sig.clone());
+                    if fn_abi.is_some_and(|a| a.ret.layout.is_uninhabited()) {
+                        self.cx.module.borrow_mut().set_extern_func_noreturn(ext_idx);
+                    }
                     let sig_override = Some(self.cx.module.borrow_mut().intern_call_c_sig(call_sig));
                     self.emit(Op::CallC {
                         func_idx: ext_idx,
