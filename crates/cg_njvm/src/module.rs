@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use njvm_ir::{
-    AbiType, BinaryOp, CallCSig, ConstVal, DataSegment, Export, ExportKind, Expr, ExternFunc,
-    ExternGlobal, Function, Global, GlobalType, GpuKernel, GpuSharedVar, InitExpr, MemType,
-    MemoryType, Module, Op, SegmentMode, TargetLayout, Type as NjTy,
+    AbiType, BinaryOp, CallCSig, ConstVal, Export, ExportKind, Expr, ExternFunc, ExternGlobal,
+    Function, GpuKernel, GpuSharedVar, MemType, Module, Op, TargetLayout, Type as NjTy,
 };
 
 use crate::types::{NjTypeKind, TypeRef, TypeStore};
@@ -35,12 +34,8 @@ pub struct StaticObject {
     pub relocs: Vec<StaticReloc>,
 }
 
-pub const IMAGE_STACK_TOP: u32 = 65536;
-pub const IMAGE_DATA_BASE: u32 = 65536;
-
 pub struct NjvmModule {
     pub name: String,
-    pub portable: bool,
     pub ir: Module,
     pub local_funcs: HashMap<String, u32>,
     pub open_functions: BTreeMap<String, OpenFunction>,
@@ -54,16 +49,11 @@ pub struct NjvmModule {
 }
 
 impl NjvmModule {
-    pub fn new(name: String, portable: bool) -> Self {
+    pub fn new(name: String) -> Self {
         let mut ir = Module::new();
-        ir.target_layout = if portable {
-            TargetLayout::portable64()
-        } else {
-            TargetLayout::linux_x86_64()
-        };
+        ir.target_layout = TargetLayout::portable64();
         Self {
             name,
-            portable,
             ir,
             local_funcs: HashMap::new(),
             open_functions: BTreeMap::new(),
@@ -113,9 +103,59 @@ impl NjvmModule {
     pub fn build_gpu_nir_module(&self) -> Module {
         let mut m = self.ir.clone();
         m.target_layout = TargetLayout::gpu64();
-        njvm_ir::overflow::expand_module(&mut m);
-        promote_gpu_frame_slots(&mut m);
+        let gpu_funcs = collect_gpu_reachable_funcs(&m);
+        for &fid in &gpu_funcs {
+            if let Some(f) = m.functions.get_mut(fid as usize) {
+                njvm_ir::overflow::expand_function(f);
+            }
+        }
+        promote_gpu_frame_slots(&mut m, &gpu_funcs);
         m
+    }
+
+    /// Build a Host-only copy of `self.ir` by clearing `gpu_kernels` / `gpu_shared_vars`
+    /// and stubbing device-only functions (kernels, functions using GPU ops, and local callers
+    /// of device-only functions) with `Op::Unreachable`.
+    /// Note: only local `Call`/`ReturnCall` edges are propagated (not `CallC`, which indexes
+    /// `extern_funcs`).
+    pub fn slice_host_module(&self, target_layout: TargetLayout) -> Module {
+        let mut host = self.ir.clone();
+        host.target_layout = target_layout;
+        if host.gpu_kernels.is_empty() && host.gpu_shared_vars.is_empty() {
+            return host;
+        }
+        let mut device_only: BTreeSet<u32> =
+            host.gpu_kernels.iter().map(|k| k.func_idx).collect();
+        let mut local_callees: Vec<Vec<u32>> = Vec::with_capacity(host.functions.len());
+        for (idx, f) in host.functions.iter().enumerate() {
+            let mut callees = Vec::new();
+            if scan_ops_for_gpu_and_local_calls(&f.body, &mut callees, None) {
+                device_only.insert(idx as u32);
+            }
+            local_callees.push(callees);
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (idx, callees) in local_callees.iter().enumerate() {
+                let idx_u32 = idx as u32;
+                if !device_only.contains(&idx_u32)
+                    && callees.iter().any(|c| device_only.contains(c))
+                {
+                    device_only.insert(idx_u32);
+                    changed = true;
+                }
+            }
+        }
+        host.gpu_kernels.clear();
+        host.gpu_shared_vars.clear();
+        for &fid in &device_only {
+            if let Some(f) = host.functions.get_mut(fid as usize) {
+                f.body.clear();
+                f.body.push(Op::Unreachable);
+            }
+        }
+        host
     }
 
     pub fn next_anon_name(&mut self, prefix: &str) -> String {
@@ -340,81 +380,7 @@ impl NjvmModule {
         }
     }
 
-    pub fn build_portable_nir_module(&self) -> Module {
-        let mut m = self.ir.clone();
-        m.target_layout = TargetLayout::portable64();
 
-        let mut data_buf: Vec<u8> = Vec::new();
-        let mut sym_offset: HashMap<String, u32> = HashMap::new();
-        for obj in &self.static_objects {
-            if obj.is_tls {
-                continue;
-            }
-            let a = (obj.align as usize).max(8);
-            let pad = (a - (data_buf.len() % a)) % a;
-            data_buf.resize(data_buf.len() + pad, 0);
-            let off = IMAGE_DATA_BASE + data_buf.len() as u32;
-            sym_offset.insert(obj.bind_name.clone(), off);
-            sym_offset.insert(obj.name.clone(), off);
-            if obj.is_bss {
-                data_buf.resize(data_buf.len() + obj.bytes.len(), 0);
-            } else {
-                data_buf.extend_from_slice(&obj.bytes);
-            }
-        }
-
-        if !data_buf.is_empty() {
-            m.globals.push(Global {
-                ty: GlobalType { ty: NjTy::Ptr, mutable: true },
-                init: InitExpr::Const(ConstVal::I64(IMAGE_STACK_TOP as i64)),
-            });
-            m.globals.push(Global {
-                ty: GlobalType { ty: NjTy::Ptr, mutable: false },
-                init: InitExpr::Const(ConstVal::I64(0)),
-            });
-            m.stack_pointer = Some(0);
-            let total = IMAGE_DATA_BASE as usize + data_buf.len();
-            let pages = ((total + 65535) / 65536).max(2) as u32;
-            m.memories.push(MemoryType { min: pages, max: None, shared: false });
-            m.data.push(DataSegment {
-                mode: SegmentMode::Active {
-                    index: 0,
-                    offset: InitExpr::Const(ConstVal::I32(IMAGE_DATA_BASE as i32)),
-                },
-                bytes: data_buf,
-            });
-
-            let ext_offsets: Vec<Option<u32>> = m
-                .extern_globals
-                .iter()
-                .map(|g| sym_offset.get(&g.name).copied())
-                .collect();
-
-            fn rewrite_expr(e: &mut Expr, ext_offsets: &[Option<u32>]) {
-                if let Expr::ExternGlobalAddr(gid) = *e {
-                    if let Some(Some(off)) = ext_offsets.get(gid as usize) {
-                        *e = Expr::Binary {
-                            op: njvm_ir::BinaryOp::Add,
-                            lhs: Box::new(Expr::GlobalGet(1)),
-                            rhs: Box::new(Expr::Const {
-                                ty: NjTy::Ptr,
-                                val: ConstVal::I64(*off as i64),
-                            }),
-                            ty: NjTy::Ptr,
-                        };
-                        return;
-                    }
-                }
-                e.visit_operands_mut(&mut |child| rewrite_expr(child, ext_offsets));
-            }
-            for f in &mut m.functions {
-                for op in &mut f.body {
-                    njvm_ir::computed_goto::for_each_expr_mut(op, &mut |x| rewrite_expr(x, &ext_offsets));
-                }
-            }
-        }
-        m
-    }
 }
 
 pub fn zero_const_expr(ty: NjTy) -> Expr {
@@ -548,10 +514,232 @@ fn expr_frame_offset(e: &Expr, offsets: &HashMap<u32, i64>) -> Option<i64> {
     }
 }
 
+fn scan_expr_for_gpu_and_local_calls(
+    expr: &Expr,
+    local_callees: &mut Vec<u32>,
+    mut func_addrs: Option<&mut Vec<u32>>,
+) -> bool {
+    match expr {
+        Expr::GpuBuiltin(_) | Expr::GpuSharedAddr(_) => true,
+        Expr::FuncAddr(fid) => {
+            if let Some(addrs) = func_addrs.as_deref_mut() {
+                addrs.push(*fid);
+            }
+            false
+        }
+        Expr::Const { .. }
+        | Expr::LocalGet(_)
+        | Expr::GlobalGet(_)
+        | Expr::MemorySize
+        | Expr::LabelAddr(_)
+        | Expr::ExternGlobalAddr(_) => false,
+        Expr::Unary { val, .. }
+        | Expr::Convert { val, .. }
+        | Expr::Bitcast { val, .. }
+        | Expr::Load { ptr: val, .. }
+        | Expr::LocalTee { val, .. }
+        | Expr::MemoryGrow { delta: val }
+        | Expr::SimdUnary { val, .. }
+        | Expr::SimdSplat { val, .. }
+        | Expr::SimdExtractLane { vec: val, .. }
+        | Expr::SimdLoadExt { ptr: val, .. } => {
+            scan_expr_for_gpu_and_local_calls(val, local_callees, func_addrs)
+        }
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::SimdBinary { lhs, rhs, .. }
+        | Expr::SimdShift { vec: lhs, shift: rhs, .. }
+        | Expr::SimdReplaceLane { vec: lhs, val: rhs, .. }
+        | Expr::SimdShuffle { lhs, rhs, .. }
+        | Expr::SimdLoadLane { ptr: lhs, vec: rhs, .. } => {
+            let a = scan_expr_for_gpu_and_local_calls(lhs, local_callees, func_addrs.as_deref_mut());
+            let b = scan_expr_for_gpu_and_local_calls(rhs, local_callees, func_addrs);
+            a | b
+        }
+        Expr::Select { cond: a, then_val: b, else_val: c }
+        | Expr::SimdTernary { a, b, c, .. } => {
+            let ha = scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+            let hb = scan_expr_for_gpu_and_local_calls(b, local_callees, func_addrs.as_deref_mut());
+            let hc = scan_expr_for_gpu_and_local_calls(c, local_callees, func_addrs);
+            ha | hb | hc
+        }
+        Expr::Call { func_idx, args } => {
+            local_callees.push(*func_idx);
+            let mut hit = false;
+            for a in args {
+                hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+            }
+            hit
+        }
+        Expr::CallC { args, .. } => {
+            let mut hit = false;
+            for a in args {
+                hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+            }
+            hit
+        }
+        Expr::CallIndirect { callee, args, .. } | Expr::CallCIndirect { callee, args, .. } => {
+            let mut hit =
+                scan_expr_for_gpu_and_local_calls(callee, local_callees, func_addrs.as_deref_mut());
+            for a in args {
+                hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+            }
+            hit
+        }
+    }
+}
+
+fn scan_ops_for_gpu_and_local_calls(
+    ops: &[Op],
+    local_callees: &mut Vec<u32>,
+    mut func_addrs: Option<&mut Vec<u32>>,
+) -> bool {
+    let mut hit = false;
+    for op in ops {
+        match op {
+            Op::GpuBarrier { .. } => hit = true,
+            Op::Label { .. }
+            | Op::Jmp { .. }
+            | Op::StackSave { .. }
+            | Op::Unreachable
+            | Op::DataDrop { .. }
+            | Op::MemorySize
+            | Op::Const { .. }
+            | Op::Nop => {}
+            Op::JmpIf { cond: val, .. }
+            | Op::BrTable { index: val, .. }
+            | Op::GotoIndirect { target: val }
+            | Op::VolatileLoad { ptr: val, .. }
+            | Op::Alloca { size: val, .. }
+            | Op::StackRestore { ptr: val }
+            | Op::Setjmp { buf: val, .. }
+            | Op::Yield { val }
+            | Op::LocalSet { val, .. }
+            | Op::GlobalSet { val, .. }
+            | Op::MemoryGrow { delta: val }
+            | Op::Drop { val } => {
+                hit |= scan_expr_for_gpu_and_local_calls(val, local_callees, func_addrs.as_deref_mut());
+            }
+            Op::Store { ptr: a, val: b, .. }
+            | Op::VolatileStore { ptr: a, val: b, .. }
+            | Op::SimdStoreLane { ptr: a, vec: b, .. }
+            | Op::OverflowArith { lhs: a, rhs: b, .. }
+            | Op::Longjmp { buf: a, val: b } => {
+                hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+                hit |= scan_expr_for_gpu_and_local_calls(b, local_callees, func_addrs.as_deref_mut());
+            }
+            Op::MemoryCopy { dest: a, src: b, len: c }
+            | Op::MemoryFill { dest: a, val: b, len: c }
+            | Op::MemoryInit { dest: a, src: b, len: c, .. } => {
+                hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+                hit |= scan_expr_for_gpu_and_local_calls(b, local_callees, func_addrs.as_deref_mut());
+                hit |= scan_expr_for_gpu_and_local_calls(c, local_callees, func_addrs.as_deref_mut());
+            }
+            Op::Block { body } | Op::Loop { body } | Op::TryTable { body, .. } => {
+                hit |= scan_ops_for_gpu_and_local_calls(body, local_callees, func_addrs.as_deref_mut());
+            }
+            Op::If { cond, then_body, else_body } => {
+                hit |= scan_expr_for_gpu_and_local_calls(cond, local_callees, func_addrs.as_deref_mut());
+                hit |= scan_ops_for_gpu_and_local_calls(then_body, local_callees, func_addrs.as_deref_mut());
+                hit |= scan_ops_for_gpu_and_local_calls(else_body, local_callees, func_addrs.as_deref_mut());
+            }
+            Op::Switch { scrutinee, cases, default } => {
+                hit |= scan_expr_for_gpu_and_local_calls(scrutinee, local_callees, func_addrs.as_deref_mut());
+                for (_, body) in cases {
+                    hit |= scan_ops_for_gpu_and_local_calls(body, local_callees, func_addrs.as_deref_mut());
+                }
+                hit |= scan_ops_for_gpu_and_local_calls(default, local_callees, func_addrs.as_deref_mut());
+            }
+            Op::TypeSwitch { scrutinee, cases } => {
+                hit |= scan_expr_for_gpu_and_local_calls(scrutinee, local_callees, func_addrs.as_deref_mut());
+                for (_, body) in cases {
+                    hit |= scan_ops_for_gpu_and_local_calls(body, local_callees, func_addrs.as_deref_mut());
+                }
+            }
+            Op::Await { channel, fallback } => {
+                hit |= scan_expr_for_gpu_and_local_calls(channel, local_callees, func_addrs.as_deref_mut());
+                hit |= scan_ops_for_gpu_and_local_calls(fallback, local_callees, func_addrs.as_deref_mut());
+            }
+            Op::Return { vals } | Op::Throw { args: vals, .. } => {
+                for v in vals {
+                    hit |= scan_expr_for_gpu_and_local_calls(v, local_callees, func_addrs.as_deref_mut());
+                }
+            }
+            Op::Call { func_idx, args } | Op::ReturnCall { func_idx, args } => {
+                local_callees.push(*func_idx);
+                for a in args {
+                    hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+                }
+            }
+            Op::ReturnCallC { args, .. } => {
+                for a in args {
+                    hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+                }
+            }
+            Op::CallC { args, sret_dst, .. } => {
+                for a in args {
+                    hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+                }
+                if let Some(s) = sret_dst {
+                    hit |= scan_expr_for_gpu_and_local_calls(s, local_callees, func_addrs.as_deref_mut());
+                }
+            }
+            Op::CallIndirect { callee, args, .. } | Op::ReturnCallCIndirect { callee, args, .. } => {
+                hit |= scan_expr_for_gpu_and_local_calls(callee, local_callees, func_addrs.as_deref_mut());
+                for a in args {
+                    hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+                }
+            }
+            Op::CallCIndirect { callee, args, sret_dst, .. } => {
+                hit |= scan_expr_for_gpu_and_local_calls(callee, local_callees, func_addrs.as_deref_mut());
+                for a in args {
+                    hit |= scan_expr_for_gpu_and_local_calls(a, local_callees, func_addrs.as_deref_mut());
+                }
+                if let Some(s) = sret_dst {
+                    hit |= scan_expr_for_gpu_and_local_calls(s, local_callees, func_addrs.as_deref_mut());
+                }
+            }
+            Op::Atomic { ptr, val, replacement, .. } => {
+                if let Some(e) = ptr {
+                    hit |= scan_expr_for_gpu_and_local_calls(e, local_callees, func_addrs.as_deref_mut());
+                }
+                if let Some(e) = val {
+                    hit |= scan_expr_for_gpu_and_local_calls(e, local_callees, func_addrs.as_deref_mut());
+                }
+                if let Some(e) = replacement {
+                    hit |= scan_expr_for_gpu_and_local_calls(e, local_callees, func_addrs.as_deref_mut());
+                }
+            }
+        }
+    }
+    hit
+}
+
+fn collect_gpu_reachable_funcs(m: &Module) -> BTreeSet<u32> {
+    let mut visited = BTreeSet::new();
+    let mut queue: Vec<u32> = m.gpu_kernels.iter().map(|k| k.func_idx).collect();
+    while let Some(fid) = queue.pop() {
+        if !visited.insert(fid) {
+            continue;
+        }
+        let Some(f) = m.functions.get(fid as usize) else {
+            continue;
+        };
+        let mut callees = Vec::new();
+        let mut addrs = Vec::new();
+        scan_ops_for_gpu_and_local_calls(&f.body, &mut callees, Some(&mut addrs));
+        for next in callees.into_iter().chain(addrs) {
+            if (next as usize) < m.functions.len() && !visited.contains(&next) {
+                queue.push(next);
+            }
+        }
+    }
+    visited
+}
+
 /// Promote non-escaping `__wcc_frame_*` stack-alloca slots into NJVM-IR locals so GPU
 /// kernels never dereference a host-side `ExternGlobalAddr` frame buffer (and recursive
 /// device functions automatically save/restore promoted locals on the Shady call stack).
-fn promote_gpu_frame_slots(m: &mut Module) {
+fn promote_gpu_frame_slots(m: &mut Module, gpu_funcs: &BTreeSet<u32>) {
     let frame_gids: BTreeSet<u32> = m
         .extern_globals
         .iter()
@@ -564,7 +752,10 @@ fn promote_gpu_frame_slots(m: &mut Module) {
     }
 
     let m_snapshot = m.clone();
-    for func in &mut m.functions {
+    for (fid_usize, func) in m.functions.iter_mut().enumerate() {
+        if !gpu_funcs.contains(&(fid_usize as u32)) {
+            continue;
+        }
         let frame_loc = match func.body.first() {
             Some(Op::LocalSet {
                 idx,

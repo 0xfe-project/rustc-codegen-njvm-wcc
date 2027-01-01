@@ -41,13 +41,13 @@ pub(crate) struct CodegenCx<'tcx> {
 }
 
 impl<'tcx> CodegenCx<'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>, codegen_unit: &'tcx CodegenUnit<'tcx>, name: &str, portable: bool) -> Self {
+    pub fn new(tcx: TyCtxt<'tcx>, codegen_unit: &'tcx CodegenUnit<'tcx>, name: &str) -> Self {
         Self {
             tcx,
             codegen_unit,
             types: RefCell::new(TypeStore::new()),
             values: RefCell::new(ValStore::new()),
-            module: RefCell::new(NjvmModule::new(name.to_string(), portable)),
+            module: RefCell::new(NjvmModule::new(name.to_string())),
             instances: RefCell::new(FxHashMap::default()),
             vtables_cache: RefCell::new(FxHashMap::default()),
             statics_cache: RefCell::new(FxHashMap::default()),

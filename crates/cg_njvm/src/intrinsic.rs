@@ -487,7 +487,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     ty: NjTy::Ptr,
                 };
                 self.emit(Op::Setjmp { buf: jmpbuf_ptr, dest: sj_l });
-                self.emit(Op::JmpIf { cond: Expr::LocalGet(sj_l), target: catch_bb.0 });
+                self.emit(Op::JmpIf { cond: Expr::LocalGet(sj_l), target: catch_bb.label_id });
 
                 // Try path: call try_fn(data), pop frame, store 0 (no panic), goto done_bb
                 self.call(try_sig, None, None, try_fn, ReturnSlot::Direct, &[data], None, None);

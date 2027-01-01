@@ -6,7 +6,10 @@ use crate::types::TypeRef;
 pub struct ValueRef(pub u32);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct BasicBlockId(pub u32);
+pub struct BasicBlockId {
+    pub func_idx: u32,
+    pub label_id: u32,
+}
 
 #[derive(Clone, Debug)]
 pub enum ValKind {
@@ -130,11 +133,11 @@ impl OpenFunction {
             ops: Vec::new(),
             terminated: false,
         });
-        BasicBlockId(id)
+        BasicBlockId { func_idx: self.func_idx, label_id: id }
     }
 
     pub fn emit(&mut self, bb: BasicBlockId, op: Op) {
-        if let Some(b) = self.blocks.get_mut(&bb.0) {
+        if let Some(b) = self.blocks.get_mut(&bb.label_id) {
             if !b.terminated {
                 b.ops.push(op);
             }
@@ -142,7 +145,7 @@ impl OpenFunction {
     }
 
     pub fn terminate(&mut self, bb: BasicBlockId, op: Op) {
-        if let Some(b) = self.blocks.get_mut(&bb.0) {
+        if let Some(b) = self.blocks.get_mut(&bb.label_id) {
             if !b.terminated {
                 b.ops.push(op);
                 b.terminated = true;

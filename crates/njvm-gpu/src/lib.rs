@@ -1,12 +1,17 @@
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 //! Idiomatic, zero-`unsafe` pure-Rust GPU/SIMT programming library for `rustc_codegen_njvm`.
 //!
 //! User kernels are written in normal safe Rust using `#[gpu_kernel(workgroup = [64, 1, 1])]`,
-//! `#[gpu_shared]`, `Buffer<T>`, `BufferMut<T>`, `Shared<T, N>`, `gpu::*`, and `sync::*`.
-//! The `#[gpu_kernel]` proc-macro expands `Buffer<T>` / `BufferMut<T>` parameters into the
-//! `(ptr, len)` C-ABI expected by `njvm-vk-run` and `njvm-metal-run`, keeping all FFI and
-//! pointer construction isolated inside the generated entry shim.
+//! `#[gpu_shared]`, `Buffer<T>`, `BufferMut<T>`, `Shared<T, N>`, `gpu::*`, and `sync::*`,
+//! and dispatched from host Rust in the same file via `my_kernel::dispatch([gx, gy, gz], ...)`
+//! accepting either `&[T]`/`&mut [T]` (auto H2D/D2H) or explicit device-resident `&GpuBuf<T>`.
+
+mod host;
+pub use host::{
+    BufferReadGuard, BufferWriteGuard, GpuBuf, GpuError, IntoBufferArg, IntoBufferMutArg,
+    KernelScalar, ParamPacker, dispatch_raw, init, is_available, rt, shutdown,
+};
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -718,10 +723,11 @@ macro_rules! gpu_panic_handler {
     };
 }
 
-/// Prelude importing the everyday GPU programming surface.
+/// Prelude importing the everyday device and host GPU programming surface.
 pub mod prelude {
     pub use crate::{
-        AtomicU32, Bounded, Buffer, BufferMut, Cursor, Dim3, Grid2D, InteriorCell2D, Shared, StridedCursor, ZipCursor, gpu, gpu_kernel, gpu_panic_handler, gpu_shared,
-        sync,
+        AtomicU32, Bounded, Buffer, BufferMut, Cursor, Dim3, GpuBuf, GpuError, Grid2D,
+        InteriorCell2D, Shared, StridedCursor, ZipCursor, gpu, gpu_kernel, gpu_panic_handler,
+        gpu_shared, sync,
     };
 }
