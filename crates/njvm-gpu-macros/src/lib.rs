@@ -1,8 +1,12 @@
 //! Zero-dependency procedural macros for `njvm-gpu`.
 //!
-//! - `#[gpu_kernel(workgroup = [64, 1, 1])]`: expands `Buffer<T>` / `BufferMut<T>`
-//!   parameters into the `(ptr, len)` C-ABI expected by `njvm-vk-run` / `njvm-metal-run`,
-//!   wrapping the user body in safe `Buffer` / `BufferMut` bindings with zero user `unsafe`.
+//! - `#[gpu_kernel(workgroup = [64, 1, 1])]`:
+//!   1. Expands `Buffer<T>` / `BufferMut<T>` parameters into the `(ptr, len)` device C-ABI
+//!      and places the kernel in `.njvm.gpu.kernel.XxYxZ` so `cg_njvm` + NJVM embed a
+//!      single-platform shader descriptor (`__njvm_gpu_desc_<sym>`) into `.rodata`.
+//!   2. Generates a zero-sized host companion type `enum <name> {}` providing
+//!      `<name>::dispatch([gx, gy, gz], ...)` accepting `&[T]`/`&mut [T]` (auto H2D/D2H)
+//!      or device-resident `&GpuBuf<T>` / `&mut GpuBuf<T>`, plus `WORKGROUP_SIZE` and `desc()`.
 //! - `#[gpu_shared]`: places a `static` in `.njvm.gpu.shared` for workgroup-shared memory.
 
 extern crate proc_macro;
@@ -170,7 +174,6 @@ fn detect_buffer_kind(ty_tokens: &[TokenTree]) -> Option<BufferKind> {
             if (name == "Buffer" || name == "BufferMut")
                 && matches!(ty_tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '<')
             {
-                // Extract inner tokens between matching < and >.
                 let mut depth = 0usize;
                 let mut inner = TokenStream::new();
                 let mut j = i + 1;
@@ -204,6 +207,34 @@ fn detect_buffer_kind(ty_tokens: &[TokenTree]) -> Option<BufferKind> {
     None
 }
 
+fn extract_visibility(prefix: &[TokenTree]) -> TokenStream {
+    let mut vis = TokenStream::new();
+    let mut i = 0;
+    while i < prefix.len() {
+        match &prefix[i] {
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                // Skip #[...] attribute
+                i += 2;
+            }
+            TokenTree::Ident(id) if id.to_string() == "pub" => {
+                vis.extend(std::iter::once(prefix[i].clone()));
+                if let Some(TokenTree::Group(g)) = prefix.get(i + 1) {
+                    if g.delimiter() == Delimiter::Parenthesis {
+                        vis.extend(std::iter::once(prefix[i + 1].clone()));
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    vis
+}
+
 fn expand_gpu_kernel(item: TokenStream, wx: u32, wy: u32, wz: u32) -> Result<TokenStream, String> {
     let tokens: Vec<TokenTree> = item.into_iter().collect();
     let fn_pos = tokens
@@ -213,6 +244,7 @@ fn expand_gpu_kernel(item: TokenStream, wx: u32, wy: u32, wz: u32) -> Result<Tok
 
     // Collect any leading attributes/visibility before `fn`.
     let prefix = &tokens[..fn_pos];
+    let vis_tokens = extract_visibility(prefix);
     let fn_name = match tokens.get(fn_pos + 1) {
         Some(TokenTree::Ident(id)) => id.clone(),
         _ => return Err("expected function name after `fn`".into()),
@@ -236,6 +268,11 @@ fn expand_gpu_kernel(item: TokenStream, wx: u32, wy: u32, wz: u32) -> Result<Tok
 
     let mut abi_params = TokenStream::new();
     let mut bindings = TokenStream::new();
+    let mut dispatch_lifetimes: Vec<String> = Vec::new();
+    let mut dispatch_params = "grid: [u32; 3]".parse::<TokenStream>().unwrap();
+    let mut dispatch_prep = TokenStream::new();
+    let mut dispatch_finish = TokenStream::new();
+
     for (idx, p) in params.iter().enumerate() {
         if idx > 0 {
             abi_params.extend(std::iter::once(TokenTree::Punct(Punct::new(
@@ -243,6 +280,11 @@ fn expand_gpu_kernel(item: TokenStream, wx: u32, wy: u32, wz: u32) -> Result<Tok
                 Spacing::Alone,
             ))));
         }
+        dispatch_params.extend(std::iter::once(TokenTree::Punct(Punct::new(
+            ',',
+            Spacing::Alone,
+        ))));
+
         let pname = &p.name;
         match detect_buffer_kind(&p.ty_tokens) {
             Some(BufferKind::Const(inner_ty)) => {
@@ -257,6 +299,23 @@ fn expand_gpu_kernel(item: TokenStream, wx: u32, wy: u32, wz: u32) -> Result<Tok
                 bindings.extend(
                     format!(
                         "let {mut_kw}{pname}: ::njvm_gpu::Buffer<{inner_ty}> = unsafe {{ ::njvm_gpu::Buffer::from_raw_parts({ptr_name}, {len_name} as usize) }};"
+                    )
+                    .parse::<TokenStream>()
+                    .unwrap(),
+                );
+
+                // Host dispatch parameter + H2D/pass-through guard
+                dispatch_params.extend(std::iter::once(TokenTree::Ident(pname.clone())));
+                dispatch_params.extend(
+                    format!(": impl ::njvm_gpu::IntoBufferArg<{inner_ty}>")
+                        .parse::<TokenStream>()
+                        .unwrap(),
+                );
+                dispatch_prep.extend(
+                    format!(
+                        "let __njvm_guard_{idx} = ::njvm_gpu::IntoBufferArg::<{inner_ty}>::prepare_read({pname})?;
+                         __njvm_packer.push_u64(__njvm_guard_{idx}.device_addr())?;
+                         __njvm_packer.push_u32(__njvm_guard_{idx}.len())?;"
                     )
                     .parse::<TokenStream>()
                     .unwrap(),
@@ -278,6 +337,31 @@ fn expand_gpu_kernel(item: TokenStream, wx: u32, wy: u32, wz: u32) -> Result<Tok
                     .parse::<TokenStream>()
                     .unwrap(),
                 );
+
+                // Host dispatch parameter + H2D/D2H or pass-through guard
+                let lt = format!("'__njvm_{idx}");
+                dispatch_lifetimes.push(lt.clone());
+                dispatch_params.extend(std::iter::once(TokenTree::Ident(pname.clone())));
+                dispatch_params.extend(
+                    format!(": impl ::njvm_gpu::IntoBufferMutArg<{lt}, {inner_ty}>")
+                        .parse::<TokenStream>()
+                        .unwrap(),
+                );
+                dispatch_prep.extend(
+                    format!(
+                        "let __njvm_guard_{idx} = ::njvm_gpu::IntoBufferMutArg::<{lt}, {inner_ty}>::prepare_write({pname})?;
+                         __njvm_packer.push_u64(__njvm_guard_{idx}.device_addr())?;
+                         __njvm_packer.push_u32(__njvm_guard_{idx}.len())?;"
+                    )
+                    .parse::<TokenStream>()
+                    .unwrap(),
+                );
+                dispatch_finish.extend(
+                    format!("__njvm_guard_{idx}.finish()?;"
+                    )
+                    .parse::<TokenStream>()
+                    .unwrap(),
+                );
             }
             None => {
                 if p.is_mut {
@@ -289,6 +373,19 @@ fn expand_gpu_kernel(item: TokenStream, wx: u32, wy: u32, wz: u32) -> Result<Tok
                     Spacing::Alone,
                 ))));
                 abi_params.extend(p.ty_tokens.iter().cloned());
+
+                dispatch_params.extend(std::iter::once(TokenTree::Ident(pname.clone())));
+                dispatch_params.extend(std::iter::once(TokenTree::Punct(Punct::new(
+                    ':',
+                    Spacing::Alone,
+                ))));
+                dispatch_params.extend(p.ty_tokens.iter().cloned());
+                dispatch_prep.extend(
+                    format!("::njvm_gpu::KernelScalar::pack({pname}, &mut __njvm_packer)?;"
+                    )
+                    .parse::<TokenStream>()
+                    .unwrap(),
+                );
             }
         }
     }
@@ -297,15 +394,18 @@ fn expand_gpu_kernel(item: TokenStream, wx: u32, wy: u32, wz: u32) -> Result<Tok
     inner_body.extend(body_group.stream());
 
     let section = format!(".njvm.gpu.kernel.{wx}x{wy}x{wz}");
+    let desc_link_name = format!("__njvm_gpu_desc_{fn_name}");
+
     let mut out = TokenStream::new();
+    // 1. Device kernel function symbol (compiled to SPIR-V/MSL and embedded into .rodata by NJVM).
     out.extend(
-        format!("#[unsafe(no_mangle)] #[unsafe(link_section = {section:?})] ")
+        format!("#[allow(dead_code)] #[unsafe(no_mangle)] #[unsafe(link_section = {section:?})] ")
             .parse::<TokenStream>()
             .unwrap(),
     );
     out.extend(prefix.iter().cloned());
     out.extend(r#"extern "C" fn "#.parse::<TokenStream>().unwrap());
-    out.extend(std::iter::once(TokenTree::Ident(fn_name)));
+    out.extend(std::iter::once(TokenTree::Ident(fn_name.clone())));
     out.extend(std::iter::once(TokenTree::Group(Group::new(
         Delimiter::Parenthesis,
         abi_params,
@@ -313,6 +413,80 @@ fn expand_gpu_kernel(item: TokenStream, wx: u32, wy: u32, wz: u32) -> Result<Tok
     out.extend(std::iter::once(TokenTree::Group(Group::new(
         Delimiter::Brace,
         inner_body,
+    ))));
+
+    // 2. Host companion type `enum <fn_name> {}` providing `<fn_name>::dispatch([gx, gy, gz], ...)`.
+    out.extend(
+        "#[allow(non_camel_case_types, dead_code)] "
+            .parse::<TokenStream>()
+            .unwrap(),
+    );
+    out.extend(vis_tokens);
+    out.extend("enum ".parse::<TokenStream>().unwrap());
+    out.extend(std::iter::once(TokenTree::Ident(fn_name.clone())));
+    out.extend(std::iter::once(TokenTree::Group(Group::new(
+        Delimiter::Brace,
+        TokenStream::new(),
+    ))));
+
+    let mut dispatch_body = TokenStream::new();
+    dispatch_body.extend(
+        "let mut __njvm_packer = ::njvm_gpu::ParamPacker::new();"
+            .parse::<TokenStream>()
+            .unwrap(),
+    );
+    dispatch_body.extend(dispatch_prep);
+    dispatch_body.extend(
+        "::njvm_gpu::dispatch_raw(Self::desc(), grid, __njvm_packer.as_bytes())?;"
+            .parse::<TokenStream>()
+            .unwrap(),
+    );
+    dispatch_body.extend(dispatch_finish);
+    dispatch_body.extend(
+        "core::result::Result::Ok(())"
+            .parse::<TokenStream>()
+            .unwrap(),
+    );
+
+    let mut impl_body = TokenStream::new();
+    impl_body.extend(
+        format!(
+            r#"#[allow(dead_code)] pub const WORKGROUP_SIZE: [u32; 3] = [{wx}u32, {wy}u32, {wz}u32];
+             #[allow(dead_code)] #[inline(always)] pub fn desc() -> *const ::njvm_gpu::rt::RawGpuDesc {{
+                 unsafe extern "C" {{
+                     #[link_name = {desc_link_name:?}]
+                     static __njvm_desc: ::njvm_gpu::rt::RawGpuDesc;
+                 }}
+                 core::ptr::addr_of!(__njvm_desc)
+             }}
+             #[allow(dead_code, unused_mut)] #[inline] pub fn dispatch"#
+        )
+        .parse::<TokenStream>()
+        .unwrap(),
+    );
+    if !dispatch_lifetimes.is_empty() {
+        let lt_generics = format!("<{}>", dispatch_lifetimes.join(", "));
+        impl_body.extend(lt_generics.parse::<TokenStream>().unwrap());
+    }
+    impl_body.extend(std::iter::once(TokenTree::Group(Group::new(
+        Delimiter::Parenthesis,
+        dispatch_params,
+    ))));
+    impl_body.extend(
+        "-> core::result::Result<(), ::njvm_gpu::GpuError>"
+            .parse::<TokenStream>()
+            .unwrap(),
+    );
+    impl_body.extend(std::iter::once(TokenTree::Group(Group::new(
+        Delimiter::Brace,
+        dispatch_body,
+    ))));
+
+    out.extend("impl ".parse::<TokenStream>().unwrap());
+    out.extend(std::iter::once(TokenTree::Ident(fn_name)));
+    out.extend(std::iter::once(TokenTree::Group(Group::new(
+        Delimiter::Brace,
+        impl_body,
     ))));
 
     let _ = Literal::u32_unsuffixed;

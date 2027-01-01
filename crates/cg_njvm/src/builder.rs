@@ -869,7 +869,11 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     fn build(cx: &'a CodegenCx<'tcx>, llbb: BasicBlockId) -> Self {
         let current_fn = {
             let m = cx.module.borrow();
-            m.open_functions.iter().rev().find(|(_, f)| f.blocks.contains_key(&llbb.0)).map(|(k, _)| k.clone()).unwrap_or_default()
+            m.open_functions
+                .iter()
+                .find(|(_, f)| f.func_idx == llbb.func_idx)
+                .map(|(k, _)| k.clone())
+                .unwrap_or_default()
         };
         Self { cx, current_bb: llbb, current_fn }
     }
@@ -893,6 +897,16 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     }
 
     fn switch_to_block(&mut self, llbb: BasicBlockId) {
+        if llbb.func_idx != self.current_bb.func_idx {
+            let m = self.cx.module.borrow();
+            if let Some((k, _)) = m
+                .open_functions
+                .iter()
+                .find(|(_, f)| f.func_idx == llbb.func_idx)
+            {
+                self.current_fn = k.clone();
+            }
+        }
         self.current_bb = llbb;
     }
 
@@ -929,13 +943,13 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     }
 
     fn br(&mut self, dest: BasicBlockId) {
-        self.terminate(Op::Jmp { target: dest.0 });
+        self.terminate(Op::Jmp { target: dest.label_id });
     }
 
     fn cond_br(&mut self, cond: ValueRef, then_llbb: BasicBlockId, else_llbb: BasicBlockId) {
         let c = self.val_to_expr_as(cond, NjTy::I32);
-        self.emit(Op::JmpIf { cond: c, target: then_llbb.0 });
-        self.terminate(Op::Jmp { target: else_llbb.0 });
+        self.emit(Op::JmpIf { cond: c, target: then_llbb.label_id });
+        self.terminate(Op::Jmp { target: else_llbb.label_id });
     }
 
     fn switch(&mut self, v: ValueRef, else_llbb: BasicBlockId, cases: impl ExactSizeIterator<Item = (u128, BasicBlockId)>) {
@@ -951,9 +965,9 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
                 let eq_lo = Expr::binary(BinaryOp::Eq, Expr::LocalGet(lo_l), Expr::Const { ty: NjTy::U64, val: ConstVal::I64((cval as u64) as i64) }, NjTy::U64);
                 let eq_hi = Expr::binary(BinaryOp::Eq, Expr::LocalGet(hi_l), Expr::Const { ty: NjTy::U64, val: ConstVal::I64(((cval >> 64) as u64) as i64) }, NjTy::U64);
                 let cond = Expr::binary(BinaryOp::And, eq_lo, eq_hi, NjTy::I32);
-                self.emit(Op::JmpIf { cond, target: target.0 });
+                self.emit(Op::JmpIf { cond, target: target.label_id });
             }
-            self.terminate(Op::Jmp { target: else_llbb.0 });
+            self.terminate(Op::Jmp { target: else_llbb.label_id });
             return;
         }
         let sc = self.cx.types.borrow().to_njvm_scalar(ty).unwrap_or(NjTy::U64);
@@ -963,9 +977,9 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         self.emit(Op::LocalSet { idx: scrut_l, val: norm });
         for (cval, target) in cases {
             let cond = Expr::binary(BinaryOp::Eq, Expr::LocalGet(scrut_l), int_bits_const(sc, cval), sc);
-            self.emit(Op::JmpIf { cond, target: target.0 });
+            self.emit(Op::JmpIf { cond, target: target.label_id });
         }
-        self.terminate(Op::Jmp { target: else_llbb.0 });
+        self.terminate(Op::Jmp { target: else_llbb.label_id });
     }
 
     fn invoke(
@@ -1034,7 +1048,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         };
         self.emit(Op::Setjmp { buf: jmpbuf_ptr, dest: sj_l });
         // if sj != 0 -> goto catch (longjmp already popped *TLS_HEAD)
-        self.emit(Op::JmpIf { cond: Expr::LocalGet(sj_l), target: catch.0 });
+        self.emit(Op::JmpIf { cond: Expr::LocalGet(sj_l), target: catch.label_id });
 
         let res = self.call(llty, fn_attrs, fn_abi, llfn, return_slot, args, funclet, instance);
 
@@ -1343,8 +1357,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         self.br(loop_bb);
         self.switch_to_block(loop_bb);
         let cond = Expr::binary(BinaryOp::Lt, Expr::LocalGet(idx_l), Expr::Const { ty: NjTy::U64, val: ConstVal::I64(count as i64) }, NjTy::U64);
-        self.emit(Op::JmpIf { cond, target: body_bb.0 });
-        self.terminate(Op::Jmp { target: done_bb.0 });
+        self.emit(Op::JmpIf { cond, target: body_bb.label_id });
+        self.terminate(Op::Jmp { target: done_bb.label_id });
         self.switch_to_block(body_bb);
         let base = self.val_to_expr_as(dest.val.llval, NjTy::Ptr);
         let byte_off = Expr::binary(BinaryOp::Mul, Expr::LocalGet(idx_l), Expr::Const { ty: NjTy::U64, val: ConstVal::I64(elem_size as i64) }, NjTy::U64);

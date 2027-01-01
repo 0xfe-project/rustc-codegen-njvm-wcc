@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan + Mesa lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustc-dev, rust-src
+
+      - name: Build workspace (release)
+        run: cargo +nightly build --release --workspace
+
+      - name: Run unit tests
+        run: cargo +nightly test -p njvm-gpu -p njvm-gpu-macros
+
+      - name: Run single-file CPU+GPU E2E (Mesa lavapipe) and pure-CPU dead-stripping check
+        run: bash e2e/gpu-single-file/run.sh
