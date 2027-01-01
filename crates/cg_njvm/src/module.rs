@@ -113,6 +113,7 @@ impl NjvmModule {
     pub fn build_gpu_nir_module(&self) -> Module {
         let mut m = self.ir.clone();
         m.target_layout = TargetLayout::gpu64();
+        njvm_ir::overflow::expand_module(&mut m);
         promote_gpu_frame_slots(&mut m);
         m
     }

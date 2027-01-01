@@ -95,6 +95,165 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         }
     }
 
+    fn try_emit_tail_call(
+        &mut self,
+        llty: TypeRef,
+        fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+        llfn: ValueRef,
+        return_slot: ReturnSlot<ValueRef>,
+        args: &[ValueRef],
+        funclet: Option<&NjFunclet>,
+    ) -> bool {
+        if funclet.is_some() || !matches!(return_slot, ReturnSlot::Direct) || fn_abi.ret.is_indirect() {
+            return false;
+        }
+
+        let (caller_ir_params, caller_ir_results) = {
+            let m = self.cx.module.borrow();
+            let Some(f) = m.open_functions.get(&self.current_fn) else {
+                return false;
+            };
+            if f.has_agg_ret
+                || f.frame_local.is_some()
+                || f.frame_bytes > 0
+                || !f.agg_param_indices.is_empty()
+                || f.is_variadic
+                || m.ir.gpu_kernels.iter().any(|k| k.func_idx == f.func_idx)
+            {
+                return false;
+            }
+            (f.ir_params.clone(), f.ir_results.clone())
+        };
+
+        let (ret_ty, sig_arg_tys, is_variadic) = match self.cx.types.borrow().get(llty).clone() {
+            NjTypeKind::Func { ret, args, variadic } => (ret, args, variadic),
+            _ => return false,
+        };
+        if is_variadic || fn_abi.c_variadic {
+            return false;
+        }
+
+        let fn_info = self.cx.values.borrow().get(llfn).kind.clone();
+        if let ValKind::FuncRef { ref name, .. } = fn_info {
+            if name.starts_with("__njvm_gpu_") {
+                return false;
+            }
+        }
+
+        let mut abi_params: Vec<AbiType> = Vec::with_capacity(args.len());
+        let mut non_void_args: Vec<ValueRef> = Vec::with_capacity(args.len());
+        for (i, &arg_v) in args.iter().enumerate() {
+            let arg_ty = sig_arg_tys.get(i).copied().unwrap_or_else(|| self.cx.val_ty(arg_v));
+            let at = {
+                let ts = self.cx.types.borrow();
+                let mut m = self.cx.module.borrow_mut();
+                ts.to_abi_type(arg_ty, &mut m.ir.abi_structs)
+            };
+            if at == AbiType::Void {
+                continue;
+            }
+            if matches!(at, AbiType::Struct(_) | AbiType::V128) {
+                return false;
+            }
+            abi_params.push(at);
+            non_void_args.push(arg_v);
+        }
+
+        let abi_ret = {
+            let ts = self.cx.types.borrow();
+            let mut m = self.cx.module.borrow_mut();
+            ts.to_abi_type(ret_ty, &mut m.ir.abi_structs)
+        };
+        if matches!(abi_ret, AbiType::Struct(_)) {
+            return false;
+        }
+        let callee_ir_results: Vec<NjTy> = abi_ret.to_ir_type().into_iter().collect();
+        if callee_ir_results != caller_ir_results {
+            return false;
+        }
+
+        // Ensure callee outgoing stack argument area <= caller's across SysV, Win64, and AAPCS64.
+        let callee_ir_params: Vec<NjTy> = abi_params
+            .iter()
+            .map(|a| a.to_ir_type().unwrap_or(NjTy::Ptr))
+            .collect();
+        if abi_params.len() > 4 && callee_ir_params != caller_ir_params {
+            return false;
+        }
+
+        let call_args: Vec<Expr> = non_void_args
+            .into_iter()
+            .zip(abi_params.iter())
+            .map(|(arg_v, &at)| self.val_to_expr_as(arg_v, at.to_ir_type().unwrap()))
+            .collect();
+        let call_sig = CallCSig {
+            params: abi_params,
+            ret: abi_ret,
+            fixed_args: None,
+        };
+
+        match fn_info {
+            ValKind::FuncRef { name, .. } => {
+                let local_idx = self.cx.module.borrow().local_funcs.get(&name).copied();
+                if let Some(fidx) = local_idx {
+                    let (callee_params, callee_results, callee_has_c_abi) = {
+                        let m = self.cx.module.borrow();
+                        let cf = &m.ir.functions[fidx as usize];
+                        let has_c_abi = m.ir.func_c_abi_sigs.iter().any(|&(idx, _)| idx == fidx);
+                        (cf.params.clone(), cf.results.clone(), has_c_abi)
+                    };
+                    if !callee_has_c_abi
+                        && callee_params.len() == call_args.len()
+                        && callee_results == caller_ir_results
+                    {
+                        let coerced_args: Vec<Expr> = call_args
+                            .into_iter()
+                            .zip(callee_params.iter())
+                            .zip(call_sig.params.iter())
+                            .map(|((e, &to_t), &ab)| {
+                                let from_t = ab.to_ir_type().unwrap_or(NjTy::Ptr);
+                                coerce_njvm_expr(e, from_t, to_t)
+                            })
+                            .collect();
+                        self.terminate(Op::ReturnCall {
+                            func_idx: fidx,
+                            args: coerced_args,
+                        });
+                        return true;
+                    }
+                    return false;
+                }
+                let ext_idx = {
+                    let mut m = self.cx.module.borrow_mut();
+                    if let Some(&idx) = m.extern_func_map.get(&name) {
+                        let sig_idx = m.ir.extern_funcs[idx as usize].sig as usize;
+                        if m.ir.call_c_sigs.get(sig_idx) != Some(&call_sig) {
+                            return false;
+                        }
+                        idx
+                    } else {
+                        m.intern_extern_func(&name, call_sig)
+                    }
+                };
+                self.terminate(Op::ReturnCallC {
+                    func_idx: ext_idx,
+                    args: call_args,
+                });
+                true
+            }
+            _ => {
+                let callee_e = self.val_to_expr_as(llfn, NjTy::Ptr);
+                let sig_idx = self.cx.module.borrow_mut().intern_call_c_sig(call_sig);
+                self.terminate(Op::ReturnCallCIndirect {
+                    sig_idx,
+                    callee: callee_e,
+                    args: call_args,
+                });
+                true
+            }
+        }
+    }
+
     fn try_codegen_gpu_intrinsic(
         &mut self,
         name: &str,
@@ -974,6 +1133,37 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     fn checked_binop(&mut self, oop: OverflowOp, ty: Ty<'_>, lhs: ValueRef, rhs: ValueRef) -> (ValueRef, ValueRef) {
         let is_signed = ty.is_signed();
         let bool_ty = self.cx.intern_type(NjTypeKind::Bool);
+        let val_ty = self.cx.val_ty(lhs);
+        let width = self.cx.int_width(val_ty).unwrap_or(64);
+        if matches!(width, 32 | 64) {
+            let nj_ty = match (width, is_signed) {
+                (32, true) => NjTy::I32,
+                (32, false) => NjTy::U32,
+                (64, true) => NjTy::I64,
+                (64, false) => NjTy::U64,
+                _ => unreachable!(),
+            };
+            let nj_op = match oop {
+                OverflowOp::Add => njvm_ir::OverflowOp::Add,
+                OverflowOp::Sub => njvm_ir::OverflowOp::Sub,
+                OverflowOp::Mul => njvm_ir::OverflowOp::Mul,
+            };
+            let l = self.val_to_expr_as(lhs, nj_ty);
+            let r = self.val_to_expr_as(rhs, nj_ty);
+            let val_local = self.alloc_local(nj_ty);
+            let ov_local = self.alloc_local(NjTy::I32);
+            self.emit(Op::OverflowArith {
+                op: nj_op,
+                ty: nj_ty,
+                lhs: l,
+                rhs: r,
+                value: val_local,
+                overflowed: ov_local,
+            });
+            let res = self.cx.alloc_val(ValKind::Local { local_idx: val_local, nj_ty }, val_ty);
+            let ov_b = self.cx.alloc_val(ValKind::Local { local_idx: ov_local, nj_ty: NjTy::I32 }, bool_ty);
+            return (res, ov_b);
+        }
         match oop {
             OverflowOp::Add => {
                 let res = self.add(lhs, rhs);
@@ -1742,6 +1932,9 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     }
 
     fn tail_call(&mut self, llty: TypeRef, fn_attrs: Option<&CodegenFnAttrs>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>, llfn: ValueRef, return_slot: ReturnSlot<ValueRef>, args: &[ValueRef], funclet: Option<&NjFunclet>, instance: Option<Instance<'tcx>>) {
+        if self.try_emit_tail_call(llty, fn_abi, llfn, return_slot, args, funclet) {
+            return;
+        }
         let res = self.call(llty, fn_attrs, Some(fn_abi), llfn, return_slot, args, funclet, instance);
         if fn_abi.ret.is_ignore() || fn_abi.ret.is_indirect() {
             self.ret_void();
