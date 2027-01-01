@@ -12,8 +12,8 @@ test = false
 
 [dependencies]
 cg_common = { path = "../cg_common" }
-njvm = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f1e9f23b72fe8677504a4ac900171b9231b7664f", default-features = false, features = ["gpu"] }
-njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f1e9f23b72fe8677504a4ac900171b9231b7664f" }
-njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f1e9f23b72fe8677504a4ac900171b9231b7664f" }
-codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f1e9f23b72fe8677504a4ac900171b9231b7664f" }
-aot-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f1e9f23b72fe8677504a4ac900171b9231b7664f" }
+njvm = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f3f768f72c1118c5d4a6680f949b88134ff07548", default-features = false, features = ["gpu"] }
+njvm-ir = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f3f768f72c1118c5d4a6680f949b88134ff07548" }
+njvm-io = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f3f768f72c1118c5d4a6680f949b88134ff07548" }
+codegen-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f3f768f72c1118c5d4a6680f949b88134ff07548" }
+aot-core = { git = "https://github.com/0xfe-project/NJVM.git", rev = "f3f768f72c1118c5d4a6680f949b88134ff07548" }
