@@ -11,7 +11,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 [[package]]
 name = "aot-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=cc1e2a4f541fad8464a088b3f1f8afd6d9318198#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=b829003f34d70f9f56fccc61a18075b4381f54a4#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "codegen-core",
 ]
@@ -32,7 +32,7 @@ version = "0.1.0"
 [[package]]
 name = "codegen-core"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=cc1e2a4f541fad8464a088b3f1f8afd6d9318198#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=b829003f34d70f9f56fccc61a18075b4381f54a4#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-ir",
  "njvm-tracked-alloc",
@@ -47,12 +47,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
-name = "leb128fmt"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
-
-[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -61,7 +55,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "njvm"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=cc1e2a4f541fad8464a088b3f1f8afd6d9318198#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=b829003f34d70f9f56fccc61a18075b4381f54a4#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "codegen-core",
  "njvm-gpu-lower",
@@ -79,7 +73,7 @@ dependencies = [
 [[package]]
 name = "njvm-gpu-lower"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=cc1e2a4f541fad8464a088b3f1f8afd6d9318198#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=b829003f34d70f9f56fccc61a18075b4381f54a4#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-ir",
 ]
@@ -91,35 +85,23 @@ version = "0.1.0"
 [[package]]
 name = "njvm-io"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=cc1e2a4f541fad8464a088b3f1f8afd6d9318198#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=b829003f34d70f9f56fccc61a18075b4381f54a4#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-ir",
- "njvm-link",
 ]
 
 [[package]]
 name = "njvm-ir"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=cc1e2a4f541fad8464a088b3f1f8afd6d9318198#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=b829003f34d70f9f56fccc61a18075b4381f54a4#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-tracked-alloc",
-]
-
-[[package]]
-name = "njvm-link"
-version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=cc1e2a4f541fad8464a088b3f1f8afd6d9318198#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
-dependencies = [
- "njvm-ir",
- "njvm-tracked-alloc",
- "serde",
- "wasm-encoder",
 ]
 
 [[package]]
 name = "njvm-metal"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=cc1e2a4f541fad8464a088b3f1f8afd6d9318198#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=b829003f34d70f9f56fccc61a18075b4381f54a4#b829003f34d70f9f56fccc61a18075b4381f54a4"
 dependencies = [
  "njvm-gpu-lower",
  "njvm-ir",
@@ -128,13 +110,13 @@ dependencies = [
 [[package]]
 name = "njvm-tracked-alloc"
 version = "0.9.3"
-source = "git+https://github.com/0xfe-project/NJVM.git?rev=cc1e2a4f541fad8464a088b3f1f8afd6d9318198#cc1e2a4f541fad8464a088b3f1f8afd6d9318198"
+source = "git+https://github.com/0xfe-project/NJVM.git?rev=b829003f34d70f9f56fccc61a18075b4381f54a4#b829003f34d70f9f56fccc61a18075b4381f54a4"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.112"
+version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
+checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
 ]
@@ -219,15 +201,15 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.7"
+version = "1.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 
 [[package]]
 name = "syn"
-version = "3.0.10"
+version = "3.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+checksum = "6748d478e5cb88a3b8c8c10c8fc0923473780cb4dd5daab8a4218d868aa75347"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -239,12 +221,3 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "wasm-encoder"
-version = "0.246.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61fb705ce81adde29d2a8e99d87995e39a6e927358c91398f374474746070ef7"
-dependencies = [
- "leb128fmt",
-]
